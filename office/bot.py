@@ -37,8 +37,8 @@ def format_result(task: Task, res: Result) -> str:
              None: "⚪ тестов нет — Merge заблокирован, проверь руками"}[res.tests_passed]
     if res.gate_touched:
         shown = "\n".join(f"  • {x}" for x in res.gate_touched[:6])
-        tests = ("🔒 Merge заблокирован: агент тронул проверки или окружение:\n"
-                 f"{shown}\nПосмотри diff на GitHub и смёржи там, если всё честно.")
+        tests += ("\n🔒 Merge заблокирован: агент тронул проверки или окружение:\n"
+                  f"{shown}\nПосмотри diff на GitHub и смёржи там, если всё честно.")
     warn = "".join(f"\n⚠️ {w}" for w in res.warnings)
     sha = f"\nкоммит {res.head_sha[:7]}" if res.head_sha else ""
     return (f"✅ Задача #{task.issue_number} готова\n{task.title}\n\n"

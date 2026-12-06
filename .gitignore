@@ -19,4 +19,6 @@ sandbox/
 
 # AI Office 2.0
 workspace/
-.env
+.venv/
+.pytest_cache/
+*.bundle

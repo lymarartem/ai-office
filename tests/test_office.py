@@ -567,3 +567,11 @@ def test_test_cmd_defaults_to_running_interpreter(monkeypatch):
     """В клоне репозитория нет venv, поэтому тесты обязан гонять тот же Python, что и бота."""
     monkeypatch.delenv("TEST_CMD", raising=False)
     assert sys.executable in Settings().test_cmd
+
+
+def test_gate_message_keeps_test_status_visible():
+    """При блокировке гейтом владелец должен видеть и причину, и результат тестов."""
+    res = Result(ok=True, pr_number=9, tests_passed=True, head_sha="abc1234",
+                 gate_touched=["tests/test_office.py — тест изменён"])
+    text = format_result(Task(1, "T"), res)
+    assert "тесты прошли" in text and "заблокирован" in text
