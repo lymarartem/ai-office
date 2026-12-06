@@ -12,3 +12,7 @@ permissions.json
 patches/
 backups/
 sandbox/
+
+# local data
+*.sqlite3
+.claude/settings.local.json
