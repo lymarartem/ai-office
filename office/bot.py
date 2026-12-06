@@ -17,6 +17,7 @@ HELP = (
     "/task <что сделать> — создать задачу для агента\n"
     "   первая строка = заголовок, остальное = описание\n"
     "/queue — что в очереди\n"
+    "/ping — проверка, что бот жив (ответ: pong)\n"
     "/help — эта справка"
 )
 
@@ -53,6 +54,9 @@ class OfficeBot:
         app.add_handler(CommandHandler("task", self.cmd_task, filters=self.owner))
         app.add_handler(CommandHandler("queue", self.cmd_queue, filters=self.owner))
         app.add_handler(CallbackQueryHandler(self.on_button, pattern=r"^(merge|close):\d+$"))
+        # отдельная группа: /ping не пересекается с остальными командами,
+        # а состав основной группы (group 0) остаётся прежним
+        app.add_handler(CommandHandler("ping", self.cmd_ping, filters=self.owner), group=1)
         return app
 
     async def _start(self, app: Application) -> None:
@@ -60,6 +64,9 @@ class OfficeBot:
 
     async def cmd_help(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(HELP)
+
+    async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("pong")
 
     async def cmd_task(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         title, body = parse_task_text(update.message.text or "")
