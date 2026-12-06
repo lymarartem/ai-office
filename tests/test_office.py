@@ -125,7 +125,7 @@ def test_bot_builds_without_network():
     from office.bot import OfficeBot
     cfg = Settings(telegram_token="123:abc", owner_id=1, github_token="t", github_repo="o/r")
     app = OfficeBot(cfg).build()
-    assert len(app.handlers[0]) == 4
+    assert len(app.handlers[0]) == 5
 
 
 def test_missing_settings_listed():
