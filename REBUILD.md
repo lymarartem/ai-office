@@ -1,34 +1,32 @@
 # AI Office 2.0: план пересборки
 
-Цель: Telegram → GitHub Issue → агент пишет код в Docker → PR → approve с телефона.
-Один сильный агент (Claude Code / Codex в headless-режиме) вместо 7 ролей на бесплатных моделях.
+Цель: Telegram → GitHub Issue → агент пишет код → тесты → PR → Merge с телефона.
+Один сильный агент (Claude Code в headless-режиме) вместо 7 ролей на бесплатных моделях.
 
-## Этап 0: восстановление (ветка `rebuild`) ✅
+## Этап 0: восстановление ✅
 - [x] Убраны из git локальные данные: `ai_office.db`, `chroma_db/`, `*.json`, `__pycache__`
-- [x] Удалён битый `requirements.md` (дубль зависимостей в одну строку)
-- [x] В `requirements.txt` добавлены недостающие `aiosqlite`, `playwright`
-- [ ] Локально: venv, `pip install -r requirements.txt`, проверить запуск `python main.py`
+- [x] Удалён битый `requirements.md`
 
-## Этап 1: чистка
-Оставляем (это рабочее ядро):
-- `bot/handlers.py`: Telegram-пульт (разбить на модули, сейчас 1000+ строк)
-- `bot/approval.py`, `bot/permissions.py`: подтверждение действий
-- `bot/github_issues.py`, `bot/git_manager.py`
-- `bot/docker_sandbox.py`, `bot/task_queue.py`, `bot/rate_limiter.py`
+## Этап 1: новое ядро `office/` ✅
+- [x] `office/bot.py`: Telegram-пульт, отвечает только владельцу (`/task`, `/queue`, кнопки Merge/Закрыть)
+- [x] `office/worker.py`: клон → ветка `agent/issue-N` → `claude -p` → тесты → commit → push → PR
+- [x] `office/github.py`: issues, PR, merge, close
+- [x] Агент не имеет доступа к git push и токену, это делает воркер
+- [x] `CLAUDE.md`: правила для агента
+- [x] `tests/`: 15 тестов, включая сквозной прогон воркера на локальном git
+- [x] GitHub Actions CI: pytest на каждый PR
+- [x] `python-telegram-bot` обновлён до 22.x (21.3 не работает на Python 3.13+)
+- [x] Старые зависимости вынесены в `requirements-legacy.txt`
 
-Убираем:
-- ролевых агентов: `agents/ceo.py`, `marketing.py`, `designer.py`, `analyst.py`
-- `bot/caveman.py`, `bot/distributed.py`, `bot/file_graph.py`
-- ChromaDB / векторную память (память = Git + Issues)
+## Этап 2: первый живой запуск ← ты здесь
+- [ ] Заполнить `.env` (см. `.env.example`)
+- [ ] Установить Claude Code и залогиниться
+- [ ] `python -m office` → `/task` в Telegram → получить первый PR
 
-## Этап 2: новый мозг
-- Один исполнитель: `claude -p` (headless) внутри Docker-контейнера
-- Правила для агента в `CLAUDE.md`, ограничения в `.claude/settings.json`
-- Цикл: issue → ветка → код → тесты → PR
+## Этап 3: чистка legacy
+- [ ] Удалить `agents/`, `bot/`, `core/`, `main.py`, `agent_server.py`, `config.py`, `requirements-legacy.txt`
+- [ ] Перенести полезное из `bot/docker_sandbox.py` в запуск агента внутри Docker
 
-## Этап 3: контроль качества
-- GitHub Actions: pytest на каждый PR
-- Ревью вторым проходом агента, финальный merge — только человек
-
-## Этап 4: продукт
-- Выбрать реальный продукт, который AI Office будет строить
+## Этап 4: продукт и деплой
+- [ ] Выбрать продукт, который AI Office будет строить
+- [ ] VPS 24/7 (бот + Claude Code), Railway/Render не подходят для долгих задач агента
