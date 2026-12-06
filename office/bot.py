@@ -17,6 +17,7 @@ HELP = (
     "/task <что сделать> — создать задачу для агента\n"
     "   первая строка = заголовок, остальное = описание\n"
     "/queue — что в очереди\n"
+    "/ping — проверить, что бот жив\n"
     "/help — эта справка"
 )
 
@@ -73,6 +74,7 @@ class OfficeBot:
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=self.owner))
         app.add_handler(CommandHandler("task", self.cmd_task, filters=self.owner))
         app.add_handler(CommandHandler("queue", self.cmd_queue, filters=self.owner))
+        app.add_handler(CommandHandler("ping", self.cmd_ping, filters=self.owner))
         app.add_handler(CallbackQueryHandler(self.on_button, pattern=r"^(merge|close):\d+$"))
         return app
 
@@ -133,6 +135,9 @@ class OfficeBot:
     async def cmd_queue(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         now = f"#{self.current.issue_number} {self.current.title}" if self.current else "ничего"
         await update.message.reply_text(f"Сейчас: {now}\nВ очереди: {self.queue.qsize()}")
+
+    async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("pong")
 
     async def on_button(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
