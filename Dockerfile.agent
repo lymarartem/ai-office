@@ -1,0 +1,22 @@
+# Песочница агента: Claude Code + Python + git. Видит только примонтированный /work.
+# Сборка:  docker build -f Dockerfile.agent -t ai-office-agent .
+# Вход (один раз): docker run -it --rm -v ai-office-claude:/home/agent/.claude -e CLAUDE_CONFIG_DIR=/home/agent/.claude ai-office-agent claude
+FROM node:22-bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv git ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && git config --system safe.directory '*'
+
+RUN npm install -g @anthropic-ai/claude-code
+
+RUN useradd -m -u 1001 agent \
+ && python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir pytest \
+ && chown -R agent /opt/venv \
+ && mkdir -p /home/agent/.claude && chown agent /home/agent/.claude
+
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONUTF8=1
+USER agent
+WORKDIR /work
