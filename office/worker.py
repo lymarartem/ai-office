@@ -271,10 +271,12 @@ class Worker:
             await self._run("git", "clone", self.gh.clone_url(self.cfg.github_token),
                             str(self.repo_dir), cwd=self.cfg.workspace, timeout=600)
         await self._run("git", "fetch", "origin", base)
-        await self._run("git", "checkout", "-B", base, f"origin/{base}")
+        # Прерванный прогон оставляет рабочую копию грязной, и обычный checkout падает,
+        # блокируя все следующие задачи. --force выбрасывает такой мусор.
+        await self._run("git", "checkout", "--force", "-B", base, f"origin/{base}")
         await self._run("git", "reset", "--hard", f"origin/{base}")
         await self._run("git", "clean", "-fdx", "-e", ".venv")
-        await self._run("git", "checkout", "-B", task.branch)
+        await self._run("git", "checkout", "--force", "-B", task.branch)
 
     def sandboxed(self, args: list[str]) -> list[str]:
         return docker_wrap(self.cfg, self.repo_dir, args) if self.cfg.sandbox == "docker" else args

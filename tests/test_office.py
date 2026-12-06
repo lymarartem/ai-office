@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from telegram.ext import CallbackQueryHandler
 
 from office.bot import format_result, parse_task_text
 from office.config import Settings
@@ -254,11 +255,22 @@ def test_worker_reports_no_changes(tmp_path, remote):
     assert not res.ok and "ничего не изменил" in res.error
 
 
+def _registered_commands(app) -> set[str]:
+    names = set()
+    for handlers in app.handlers.values():
+        for h in handlers:
+            names |= {str(c) for c in getattr(h, "commands", None) or ()}
+    return names
+
+
 def test_bot_builds_without_network():
+    """Проверяем, что нужные команды на месте, а не их количество:
+    счётчик ломался бы от любой новой команды, а менять этот тест агенту нельзя."""
     from office.bot import OfficeBot
     cfg = Settings(telegram_token="123:abc", owner_id=1, github_token="t", github_repo="o/r")
     app = OfficeBot(cfg).build()
-    assert len(app.handlers[0]) == 4
+    assert {"start", "help", "task", "queue"} <= _registered_commands(app)
+    assert any(isinstance(h, CallbackQueryHandler) for h in app.handlers[0])
 
 
 def test_missing_settings_listed():
@@ -575,3 +587,30 @@ def test_gate_message_keeps_test_status_visible():
                  gate_touched=["tests/test_office.py — тест изменён"])
     text = format_result(Task(1, "T"), res)
     assert "тесты прошли" in text and "заблокирован" in text
+
+
+def _push_change_to_remote(remote, tmp_path, text):
+    """Коммит в удалённую ветку: так воспроизводится расхождение после твоего git push."""
+    work = tmp_path / "pusher"
+    _git("clone", "-q", str(remote), str(work), cwd=tmp_path)
+    (work / "README.md").write_text(text, encoding="utf-8")
+    _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "upstream", cwd=work)
+    _git("push", "-q", "origin", "main", cwd=work)
+
+
+def test_worker_recovers_from_interrupted_run(tmp_path, remote):
+    """Прерванный прогон оставляет грязную копию, а в origin тем временем новый коммит.
+    Обычный checkout в такой ситуации падает и блокирует все следующие задачи."""
+    agent = tmp_path / "fake_agent.py"
+    agent.write_text(FAKE_AGENT, encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws",
+                   agent_cmd=f'"{sys.executable}" "{agent}"', test_cmd="true")
+    worker = Worker(cfg, FakeGitHub(remote))
+    assert asyncio.run(worker.handle(Task(5, "Add hello"))).ok
+
+    _push_change_to_remote(remote, tmp_path, "обновлено в origin")
+    (worker.repo_dir / "README.md").write_text("надкусано прерванным агентом", encoding="utf-8")
+
+    res = asyncio.run(worker.handle(Task(5, "Add hello")))
+    assert res.ok, res.error
+    assert (worker.repo_dir / "README.md").read_text(encoding="utf-8") == "обновлено в origin"
