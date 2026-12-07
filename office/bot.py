@@ -275,6 +275,9 @@ class OfficeBot:
             await update.message.reply_text(
                 f"#{number} сейчас между шагами, остановлю на следующем.")
 
+    async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("pong")
+
     async def on_button(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         if q.from_user.id != self.cfg.owner_id:
