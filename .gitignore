@@ -12,3 +12,13 @@ permissions.json
 patches/
 backups/
 sandbox/
+
+# local data
+*.sqlite3
+.claude/settings.local.json
+
+# AI Office 2.0
+workspace/
+.venv/
+.pytest_cache/
+*.bundle
