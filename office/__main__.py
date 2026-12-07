@@ -5,6 +5,7 @@ import sys
 
 from office.config import load
 from office.bot import OfficeBot
+from office.lock import AlreadyRunning, SingleInstance
 
 
 QUIET_LOGGERS = ("httpx", "httpcore", "telegram.ext.Updater", "telegram.request")
@@ -30,7 +31,16 @@ def main() -> int:
         if not shutil.which(tool):
             print(f"❌ Не найдена программа: {tool}", file=sys.stderr)
             return 1
-    OfficeBot(cfg).build().run_polling()
+    try:
+        lock = SingleInstance(cfg.workspace / "office.lock")
+        lock.acquire()
+    except AlreadyRunning as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 1
+    try:
+        OfficeBot(cfg).build().run_polling()
+    finally:
+        lock.release()
     return 0
 
 

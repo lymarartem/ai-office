@@ -26,8 +26,13 @@ class Settings:
         default_factory=lambda: Path(os.getenv("WORKSPACE_DIR", str(BASE_DIR / "workspace")))
     )
     agent_cmd: str = field(default_factory=lambda: os.getenv("AGENT_CMD", "claude"))
+    # Модель агента. Sonnet справляется с большинством задач и заметно дешевле Opus.
+    # Пусто = решает сам Claude Code по своим настройкам.
+    agent_model: str = field(default_factory=lambda: os.getenv("AGENT_MODEL", "sonnet").strip())
+    # Потолок размышлений для моделей с фиксированным бюджетом. Пусто = не трогаем.
+    thinking_tokens: str = field(default_factory=lambda: os.getenv("MAX_THINKING_TOKENS", "").strip())
     agent_timeout: int = field(default_factory=lambda: _int("AGENT_TIMEOUT_SEC", 1800))
-    agent_max_turns: int = field(default_factory=lambda: _int("AGENT_MAX_TURNS", 40))
+    agent_max_turns: int = field(default_factory=lambda: _int("AGENT_MAX_TURNS", 20))
     # По умолчанию тестами гоняем тот же Python, что запустил бота: в клоне репозитория
     # своего venv нет, а системный python обычно без pytest и зависимостей.
     test_cmd: str = field(

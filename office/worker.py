@@ -11,6 +11,8 @@ import os
 import re
 import shlex
 import shutil
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,11 +29,18 @@ ALLOWED_TOOLS = [
 ]
 
 
+def repo_slug(repo: str) -> str:
+    """owner/name → owner__name: имя папки, безопасное и для Windows."""
+    return repo.replace("/", "__").replace("\\", "__")
+
+
 @dataclass
 class Task:
     issue_number: int
     title: str
     body: str = ""
+    repo: str = ""          # пусто = репозиторий из .env
+    base_branch: str = ""   # пусто = ветка из .env
 
     @property
     def branch(self) -> str:
@@ -47,6 +56,7 @@ class Result:
     pr_number: int | None = None
     pr_url: str = ""
     error: str = ""
+    cancelled: bool = False
     head_sha: str = ""  # коммит, который проверили и запушили: только его можно смёржить
     gate_touched: list[str] = field(default_factory=list)  # что агент поменял в «гейте»
     warnings: list[str] = field(default_factory=list)
@@ -139,6 +149,28 @@ def build_prompt(task: Task) -> str:
     )
 
 
+BARE_PYTHON = {"python", "python3", "py", "python.exe", "python3.exe", "py.exe"}
+
+
+def normalize_test_cmd(cmd: str, interpreter: str) -> str:
+    """`TEST_CMD=python -m pytest` указывает на системный Python, где обычно нет pytest
+    и зависимостей. Подставляем интерпретатор, которым запущен бот."""
+    parts = cmd.split()
+    if parts and parts[0].strip('"').lower() in BARE_PYTHON:
+        return " ".join([f'"{interpreter}"', *parts[1:]])
+    return cmd
+
+
+TESTS_NOT_RUN = ("no module named pytest", "is not recognized", "not found",
+                 "cannot find the path", "errno 2")
+
+
+def tests_failed_to_start(out: str) -> bool:
+    """Отличает «тесты упали» от «тесты не удалось запустить»."""
+    low = out.lower()
+    return any(m in low for m in TESTS_NOT_RUN)
+
+
 def split_cmd(cmd: str, resolve: bool = True) -> list[str]:
     """Разбивает команду. resolve=True ищет полный путь (на Windows это claude.cmd)."""
     parts = [x.strip('"') for x in shlex.split(cmd, posix=os.name != "nt")]
@@ -172,13 +204,16 @@ def docker_wrap(cfg: Settings, repo_dir: Path, inner: list[str]) -> list[str]:
 
 def agent_args(cfg: Settings) -> list[str]:
     """Промпт уходит через stdin: так он не ломается о кавычки и переносы строк в cmd.exe."""
-    return [
+    args = [
         *split_cmd(cfg.agent_cmd, resolve=cfg.sandbox != "docker"), "-p",
         "--output-format", "json",
         "--max-turns", str(cfg.agent_max_turns),
         "--permission-mode", "acceptEdits",
         "--allowedTools", ",".join(ALLOWED_TOOLS),
     ]
+    if cfg.agent_model:
+        args += ["--model", cfg.agent_model]  # дешевле, чем модель по умолчанию
+    return args
 
 
 def _json_objects(raw: str) -> list[dict]:
@@ -234,17 +269,42 @@ def redact(text: str, secret: str) -> str:
     return text.replace(secret, "***") if secret else text
 
 
+class Cancelled(RuntimeError):
+    """Владелец отменил задачу из Telegram."""
+
+
 class Worker:
     def __init__(self, cfg: Settings, gh: GitHub):
         self.cfg = cfg
         self.gh = gh
-        self.repo_dir: Path = cfg.workspace / "repo"
+        self.repo_dir: Path = cfg.workspace / "repo"  # меняется под проект в handle()
+        self.started_at: float | None = None   # когда начался текущий шаг
+        self.step: str = ""                    # что делаем прямо сейчас
+        self._proc = None                      # запущенный процесс, чтобы его можно было убить
+        self._cancelled = False
+
+    def cancel(self) -> bool:
+        """Убивает текущий процесс агента. True, если было что убивать."""
+        self._cancelled = True
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return False
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return False
+        return True
+
+    def elapsed(self) -> int:
+        return 0 if self.started_at is None else int(time.monotonic() - self.started_at)
 
     async def _run(self, *args: str, cwd: Path | None = None, timeout: int = 300,
                    check: bool = True, stdin: str | None = None,
                    stdout_only: bool = False) -> tuple[int, str]:
         # UTF-8 для дочерних процессов: на Windows по умолчанию cp1252 и кириллица ломается
         env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        if self.cfg.thinking_tokens:
+            env["MAX_THINKING_TOKENS"] = self.cfg.thinking_tokens
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=str(cwd or self.repo_dir), env=env,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
@@ -253,23 +313,33 @@ class Worker:
             stderr=asyncio.subprocess.DEVNULL if stdout_only else asyncio.subprocess.STDOUT,
         )
         data = stdin.encode("utf-8") if stdin is not None else None
+        self._proc = proc
         try:
             out, _ = await asyncio.wait_for(proc.communicate(data), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
             raise RuntimeError(f"Таймаут {timeout}s: {args[0]}")
+        finally:
+            self._proc = None
+        if self._cancelled:
+            raise Cancelled("Задача отменена владельцем.")
         text = redact(out.decode("utf-8", errors="replace"), self.cfg.github_token)
         if check and proc.returncode != 0:
             raise RuntimeError(f"{' '.join(args[:3])} → код {proc.returncode}\n{text[-800:]}")
         return proc.returncode, text
 
+    def target(self, task: Task) -> tuple[str, str]:
+        """Над каким репозиторием и какой веткой работаем в этой задаче."""
+        return (task.repo or self.cfg.github_repo, task.base_branch or self.cfg.base_branch)
+
     async def prepare_repo(self, task: Task) -> None:
-        base = self.cfg.base_branch
+        repo, base = self.target(task)
         if not (self.repo_dir / ".git").exists():
             self.cfg.workspace.mkdir(parents=True, exist_ok=True)
-            await self._run("git", "clone", self.gh.clone_url(self.cfg.github_token),
-                            str(self.repo_dir), cwd=self.cfg.workspace, timeout=600)
+            await self._run("git", "clone",
+                            self.gh.clone_url(self.cfg.github_token, repo),
+                            str(self.repo_dir), cwd=self.repo_dir.parent, timeout=600)
         await self._run("git", "fetch", "origin", base)
         # Прерванный прогон оставляет рабочую копию грязной, и обычный checkout падает,
         # блокируя все следующие задачи. --force выбрасывает такой мусор.
@@ -284,13 +354,16 @@ class Worker:
     async def run_tests(self) -> tuple[bool | None, str]:
         if not (self.repo_dir / "tests").exists():
             return None, "Папки tests/ нет — тесты пропущены."
+        test_cmd = normalize_test_cmd(self.cfg.test_cmd, sys.executable)
         if self.cfg.sandbox == "docker":
             # в чистом контейнере сначала ставим зависимости проекта
             cmd = ["sh", "-c", "if [ -f requirements.txt ]; then pip install -q -r requirements.txt; "
-                               f"fi; {self.cfg.test_cmd}"]
+                               f"fi; {test_cmd}"]
         else:
-            cmd = split_cmd(self.cfg.test_cmd)
+            cmd = split_cmd(test_cmd)
         code, out = await self._run(*self.sandboxed(cmd), timeout=600, check=False)
+        if code != 0 and tests_failed_to_start(out):
+            return None, "Не удалось запустить тесты:\n" + out[-1500:]
         return code == 0, out[-1500:]
 
     async def changed_files(self, base_sha: str) -> list[tuple[str, str]]:
@@ -301,12 +374,20 @@ class Worker:
 
     async def handle(self, task: Task) -> Result:
         res = Result(ok=False)
+        self._cancelled = False
+        self.started_at = time.monotonic()
+        repo, base = self.target(task)
+        # у каждого проекта своя папка: клоны не перетирают друг друга
+        self.repo_dir = self.cfg.workspace / "repos" / repo_slug(repo)
+        self.repo_dir.parent.mkdir(parents=True, exist_ok=True)
         try:
+            self.step = "готовлю репозиторий"
             res.log.append("Готовлю репозиторий")
             await self.prepare_repo(task)
             _, base_sha = await self._run("git", "rev-parse", "HEAD", stdout_only=True)
             base_sha = base_sha.strip()
 
+            self.step = "агент пишет код"
             res.log.append("Агент работает")
             code, out = await self._run(*self.sandboxed(agent_args(self.cfg)),
                                         stdin=build_prompt(task),
@@ -321,6 +402,7 @@ class Worker:
                 res.error = "Агент ничего не изменил."
                 return res
 
+            self.step = "гоняю тесты"
             res.log.append("Запускаю тесты")
             res.tests_passed, res.tests_output = await self.run_tests()
 
@@ -336,20 +418,29 @@ class Worker:
             await self._run("git", "push", "--force", "-u", "origin", task.branch, timeout=300)
 
             tests_line = {True: "✅ тесты прошли", False: "❌ тесты упали",
-                          None: "⚪ тестов нет"}[res.tests_passed]
+                          None: "⚪ тесты не прогонялись"}[res.tests_passed]
+            if res.tests_passed is not True and res.tests_output:
+                tests_line += "\n\n```\n" + res.tests_output[-2000:] + "\n```"
+            self.step = "открываю PR"
             notes = [tests_line, f"коммит `{res.head_sha[:7]}`"]
             if res.gate_touched:
                 notes.append("🔒 агент тронул проверки, Merge из Telegram заблокирован:\n"
                              + "\n".join(f"- {x}" for x in res.gate_touched))
             notes += [f"⚠️ {w}" for w in res.warnings]
             pr = self.gh.create_pr(
-                head=task.branch, base=self.cfg.base_branch,
+                head=task.branch, base=base, repo=repo,
                 title=f"[agent] {task.title}",
                 body=f"Closes #{task.issue_number}\n\n{res.summary}\n\n---\n" + "\n".join(notes),
             )
             res.pr_number, res.pr_url = pr["number"], pr["url"]
             res.ok = True
+        except Cancelled as e:
+            res.cancelled = True
+            res.error = str(e)
         except Exception as e:  # noqa: BLE001 — любая ошибка уходит владельцу в Telegram
             logger.exception("Задача #%s упала", task.issue_number)
             res.error = redact(str(e), self.cfg.github_token)
+        finally:
+            self.step = ""
+            self.started_at = None
         return res

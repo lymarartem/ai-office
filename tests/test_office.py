@@ -7,6 +7,19 @@ from pathlib import Path
 import pytest
 from telegram.ext import CallbackQueryHandler
 
+# Settings читает .env разработчика. Без этого тесты зависят от чужой машины:
+# у владельца BASE_BRANCH=rebuild, и половина проверок падала на чужой ветке.
+OFFICE_ENV = ("TELEGRAM_BOT_TOKEN", "OWNER_TELEGRAM_ID", "GITHUB_TOKEN", "GITHUB_REPO",
+              "BASE_BRANCH", "WORKSPACE_DIR", "AGENT_CMD", "AGENT_MODEL", "AGENT_TIMEOUT_SEC",
+              "AGENT_MAX_TURNS", "TEST_CMD", "AGENT_SANDBOX", "AGENT_IMAGE",
+              "AGENT_AUTH_VOLUME", "MAX_THINKING_TOKENS")
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in OFFICE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
 from office.bot import format_result, parse_task_text
 from office.config import Settings
 from office.github import GitHub, GitHubError
@@ -40,7 +53,7 @@ def test_prompt_asks_for_new_test_files_not_edits():
 def test_agent_args_has_no_push_permission():
     args = agent_args(Settings(agent_cmd="claude"))
     tools = args[args.index("--allowedTools") + 1]
-    assert "push" not in tools and args[1] == "-p" and args[0].endswith(("claude", "claude.cmd"))
+    assert "push" not in tools and args[1] == "-p" and args[0].lower().endswith(("claude", "claude.cmd"))
 
 
 @pytest.mark.parametrize("raw,ok", [
@@ -80,10 +93,10 @@ class FakeGitHub:
     def __init__(self, remote: Path):
         self.remote, self.prs = remote, []
 
-    def clone_url(self, token: str) -> str:
+    def clone_url(self, token: str, repo: str | None = None) -> str:
         return str(self.remote)
 
-    def create_pr(self, head, base, title, body):
+    def create_pr(self, head, base, title, body, repo=None):
         self.prs.append((head, base, title, body))
         return {"number": 42, "url": "https://example.invalid/pr/42"}
 
@@ -316,9 +329,11 @@ def test_no_buttons_when_failed():
     assert pr_buttons(Result(ok=False, error="x")) is None
 
 
-def _bot():
+def _bot(tmp_path=None):
+    import tempfile
+    ws = Path(tmp_path or tempfile.mkdtemp())
     return OfficeBot(Settings(telegram_token="1:a", owner_id=1, github_token="t",
-                              github_repo="o/r"))
+                              github_repo="o/r", workspace=ws))
 
 
 class RecoverGH:
@@ -336,8 +351,8 @@ def test_recover_skips_issues_with_pr_and_dedupes():
 
     async def run():
         first = await bot.recover()
-        second = await bot.recover()
-        return first, second, bot.queue.qsize()
+        second = await bot.recover()   # повторный запуск не плодит дубли
+        return first, second, bot.store.pending()
 
     assert asyncio.run(run()) == ([2], [], 1)
 
@@ -373,12 +388,12 @@ class MergeGH:
     def __init__(self, error=None):
         self.merged, self.closed, self.error = [], [], error
 
-    def merge_pr(self, n, sha):
+    def merge_pr(self, n, sha, repo=None):
         if self.error:
             raise self.error
         self.merged.append((n, sha))
 
-    def close_pr(self, n):
+    def close_pr(self, n, repo=None):
         self.closed.append(n)
 
 
@@ -393,7 +408,7 @@ def test_merge_refused_for_not_green_pr():
 def test_merge_refused_for_stranger():
     bot = _bot()
     bot.gh = MergeGH()
-    bot.green_prs[5] = "abc1234def"
+    bot.store.approve(5, "abc1234def")
     q = FakeQuery("merge:5", user_id=999)
     asyncio.run(bot.on_button(FakeUpdate(q), None))
     assert bot.gh.merged == [] and q.alerts == ["Нет доступа"]
@@ -408,7 +423,7 @@ def _press(bot, data):
 def test_merge_pins_checked_sha_and_cannot_repeat():
     bot = _bot()
     bot.gh = MergeGH()
-    bot.green_prs[5] = "abc1234def"
+    bot.store.approve(5, "abc1234def")
     q = _press(bot, "merge:5")
     assert bot.gh.merged == [(5, "abc1234def")]  # мёржим именно проверенный коммит
     assert "смёржен" in q.message.replies[0] and "abc1234" in q.message.replies[0]
@@ -419,10 +434,10 @@ def test_merge_pins_checked_sha_and_cannot_repeat():
 def test_merge_cancelled_when_head_changed_after_check():
     bot = _bot()
     bot.gh = MergeGH(error=GitHubError("HTTP 409: Head branch was modified", 409))
-    bot.green_prs[5] = "abc1234def"
+    bot.store.approve(5, "abc1234def")
     q = _press(bot, "merge:5")
     assert bot.gh.merged == [] and "изменился" in q.message.replies[0]
-    assert 5 not in bot.green_prs  # проверка устарела, повторить кнопкой нельзя
+    assert bot.store.approved_sha(5) is None  # проверка устарела, повторить кнопкой нельзя
     q2 = _press(bot, "merge:5")
     assert "зелёными" in q2.alerts[0] and bot.gh.merged == []
 
@@ -430,17 +445,18 @@ def test_merge_cancelled_when_head_changed_after_check():
 def test_other_merge_errors_keep_the_checked_sha():
     bot = _bot()
     bot.gh = MergeGH(error=GitHubError("HTTP 405: not mergeable", 405))
-    bot.green_prs[5] = "abc1234def"
+    bot.store.approve(5, "abc1234def")
     q = _press(bot, "merge:5")
-    assert "Не вышло" in q.message.replies[0] and bot.green_prs[5] == "abc1234def"
+    assert "Не вышло" in q.message.replies[0]
+    assert bot.store.approved_sha(5) == "abc1234def"
 
 
 def test_close_forgets_the_pr():
     bot = _bot()
     bot.gh = MergeGH()
-    bot.green_prs[5] = "abc1234def"
+    bot.store.approve(5, "abc1234def")
     _press(bot, "close:5")
-    assert bot.gh.closed == [5] and 5 not in bot.green_prs
+    assert bot.gh.closed == [5] and bot.store.approved_sha(5) is None
 
 
 # --- клиент GitHub: merge привязан к sha ---
@@ -614,3 +630,527 @@ def test_worker_recovers_from_interrupted_run(tmp_path, remote):
     res = asyncio.run(worker.handle(Task(5, "Add hello")))
     assert res.ok, res.error
     assert (worker.repo_dir / "README.md").read_text(encoding="utf-8") == "обновлено в origin"
+
+
+# --- почему тесты не прошли: владелец должен это видеть ---
+
+def test_bare_python_is_replaced_with_running_interpreter():
+    from office.worker import normalize_test_cmd
+    assert normalize_test_cmd("python -m pytest -q", "/venv/py") == '"/venv/py" -m pytest -q'
+    assert normalize_test_cmd("py -m pytest", "/venv/py") == '"/venv/py" -m pytest'
+
+
+def test_explicit_interpreter_is_left_alone():
+    from office.worker import normalize_test_cmd
+    assert normalize_test_cmd("C:/proj/.venv/python.exe -m pytest", "/venv/py").startswith("C:/proj")
+    assert normalize_test_cmd("make test", "/venv/py") == "make test"
+
+
+@pytest.mark.parametrize("out,not_run", [
+    ("No module named pytest", True),
+    ("'pytest' is not recognized as an internal or external command", True),
+    ("2 failed, 71 passed", False),
+    ("assert 4 == 5", False),
+])
+def test_distinguishes_broken_env_from_failing_tests(out, not_run):
+    from office.worker import tests_failed_to_start
+    assert tests_failed_to_start(out) is not_run
+
+
+def test_missing_pytest_is_not_reported_as_failed_tests(tmp_path, remote_with_tests):
+    """Сломанное окружение — это не «тесты упали»: Merge блокируем, но врать не надо."""
+    agent = tmp_path / "a.py"
+    agent.write_text(FAKE_AGENT, encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws",
+                   agent_cmd=f'"{sys.executable}" "{agent}"',
+                   test_cmd=f'"{sys.executable}" -c "raise SystemExit(\'No module named pytest\')"')
+    worker = Worker(cfg, FakeGitHub(remote_with_tests))
+    res = asyncio.run(worker.handle(Task(5, "Add hello")))
+    assert res.tests_passed is None and "No module named pytest" in res.tests_output
+    assert not res.mergeable
+
+
+def test_owner_sees_why_tests_did_not_pass():
+    res = Result(ok=True, pr_number=9, tests_passed=False, head_sha="abc1234",
+                 tests_output="E   assert 4 == 5\n1 failed, 74 passed in 4.2s")
+    text = format_result(Task(1, "T"), res)
+    assert "1 failed, 74 passed" in text
+
+
+def test_tail_lines_keeps_the_end():
+    from office.bot import tail_lines
+    assert tail_lines("a\nb\nc\nd", 2) == "c\nd"
+
+
+def test_run_tests_uses_the_bots_interpreter_not_system_python(tmp_path):
+    """Проверяем проводку, а не только функцию: иначе подмену можно выкинуть незаметно."""
+    cfg = Settings(workspace=tmp_path / "ws", test_cmd="python -m pytest -q")
+    worker = Worker(cfg, object())
+    (worker.repo_dir / "tests").mkdir(parents=True)
+    seen = []
+
+    async def fake_run(*args, **kw):
+        seen.extend(args)
+        return 0, "1 passed"
+
+    worker._run = fake_run
+    assert asyncio.run(worker.run_tests())[0] is True
+    assert sys.executable in seen and "python" != seen[0]
+
+
+# --- замок на один экземпляр ---
+
+def test_second_instance_is_refused(tmp_path):
+    from office.lock import AlreadyRunning, SingleInstance
+    first = SingleInstance(tmp_path / "office.lock")
+    first.acquire()
+    try:
+        with pytest.raises(AlreadyRunning):
+            SingleInstance(tmp_path / "office.lock").acquire()
+    finally:
+        first.release()
+
+
+def test_lock_is_free_after_release(tmp_path):
+    from office.lock import SingleInstance
+    path = tmp_path / "office.lock"
+    SingleInstance(path).__enter__().release()
+    second = SingleInstance(path)
+    second.acquire()
+    second.release()
+
+
+def test_lock_records_pid(tmp_path):
+    """Файл должен оставаться читаемым, пока замок держат: на Windows это не бесплатно."""
+    import os
+    from office.lock import SingleInstance
+    lock = SingleInstance(tmp_path / "office.lock")
+    lock.acquire()
+    try:
+        assert lock.pid() == os.getpid()
+        assert (tmp_path / "office.lock").read_bytes()[:8]  # читается посторонним кодом
+    finally:
+        lock.release()
+
+
+def test_lock_file_can_be_reused_after_release(tmp_path):
+    """Второй запуск берёт уже существующий файл, а не падает на нём."""
+    import os
+    from office.lock import SingleInstance
+    path = tmp_path / "office.lock"
+    first = SingleInstance(path)
+    first.acquire()
+    first.release()
+    second = SingleInstance(path)
+    second.acquire()
+    try:
+        assert second.pid() == os.getpid()
+    finally:
+        second.release()
+
+
+# --- счётчик попыток ---
+
+def test_attempts_survive_restart(tmp_path):
+    from office.store import Store
+    db = tmp_path / "office.db"
+    s1 = Store(db, limit=3)
+    s1.add(7, "t")
+    s1.claim()
+    assert s1.fail(7, "boom") == 1
+    s1.close()
+    s2 = Store(db, limit=3)          # новый запуск видит прошлые попытки
+    s2.add(7, "t")
+    s2.claim()
+    assert s2.fail(7, "boom") == 2
+
+
+def test_attempts_exhaust_and_reset(tmp_path):
+    from office.store import Store
+    st = Store(tmp_path / "office.db", limit=2)
+    st.add(7, "t"); st.claim(); st.fail(7)
+    assert not st.exhausted(7)
+    st.claim() if False else None
+    st.fail(7)
+    assert st.exhausted(7)
+    st.add(7, "t")                   # постановка заново начинает с чистого листа статуса
+    assert st.claim().issue == 7
+
+
+def test_recover_skips_tasks_that_used_up_their_attempts(tmp_path):
+    from office.store import Store
+    bot = _bot(tmp_path)
+    bot.gh = RecoverGH()
+    bot.store = Store(tmp_path / "office.db", limit=1)
+    bot.store.add(2, "b"); bot.store.claim(); bot.store.fail(2, "boom")
+    assert asyncio.run(bot.recover()) == []
+    assert bot.exhausted == [2]
+
+
+# --- отмена и статус ---
+
+class SlowAgent:
+    pass
+
+
+def test_cancel_kills_the_running_agent(tmp_path, remote):
+    """Отмена должна убивать процесс агента, а не ждать таймаута."""
+    agent = tmp_path / "slow.py"
+    agent.write_text("import time\nimport sys\nsys.stdin.buffer.read()\ntime.sleep(60)\n",
+                     encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws",
+                   agent_cmd=f'"{sys.executable}" "{agent}"', agent_timeout=30)
+    worker = Worker(cfg, FakeGitHub(remote))
+
+    async def run():
+        task = asyncio.create_task(worker.handle(Task(5, "Slow")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if worker.step == "агент пишет код" and worker._proc is not None:
+                break
+        assert worker.cancel()
+        return await task
+
+    res = asyncio.run(run())
+    assert res.cancelled and not res.ok
+
+
+def test_cancelled_task_is_reported_as_cancelled():
+    res = Result(ok=False, cancelled=True, error="Задача отменена владельцем.")
+    assert "отменена" in format_result(Task(5, "T"), res)
+
+
+def test_human_time():
+    from office.bot import human_time
+    assert human_time(45) == "45 с" and human_time(125) == "2 мин 5 с"
+
+
+def test_help_mentions_new_commands():
+    from office.bot import HELP
+    assert "/status" in HELP and "/cancel" in HELP
+
+
+def test_status_and_cancel_are_registered():
+    app = _bot().build()
+    assert {"status", "cancel"} <= _registered_commands(app)
+
+
+# --- долговременная очередь ---
+
+def test_queue_and_merge_button_survive_restart(tmp_path):
+    """Главное обещание SQLite-очереди: перезапуск ничего не теряет."""
+    from office.store import Store
+    db = tmp_path / "office.db"
+    st = Store(db)
+    st.add(5, "первая")
+    st.add(6, "вторая")
+    st.approve(42, "abc1234", issue=5)
+    st.close()
+
+    after = Store(db)
+    assert after.pending() == 2
+    assert after.approved_sha(42) == "abc1234"
+    assert after.claim().issue == 5          # порядок сохранён
+
+
+def test_same_issue_is_not_queued_twice(tmp_path):
+    from office.store import Store
+    st = Store(tmp_path / "office.db")
+    assert st.add(5, "t") is True
+    assert st.add(5, "t") is False           # уже ждёт
+    st.claim()
+    assert st.add(5, "t") is False           # уже выполняется
+
+
+def test_interrupted_task_returns_to_queue_with_attempt_counted(tmp_path):
+    """Падение посреди работы не должно ни терять задачу, ни крутить её вечно."""
+    from office.store import Store
+    db = tmp_path / "office.db"
+    st = Store(db, limit=2)
+    st.add(5, "t")
+    st.claim()                                # «упали» здесь
+    st.close()
+
+    after = Store(db, limit=2)
+    assert after.requeue_stuck() == [5]
+    assert after.attempts(5) == 1
+    after.claim()
+    assert after.requeue_stuck() == []        # вторая попытка исчерпала лимит
+    assert after.exhausted(5)
+
+
+def test_store_is_usable_from_another_thread(tmp_path):
+    """Бот ходит в базу через asyncio.to_thread, поэтому это не теория."""
+    from office.store import Store
+    st = Store(tmp_path / "office.db")
+    st.add(5, "t")
+
+    async def run():
+        return await asyncio.to_thread(st.claim)
+
+    assert asyncio.run(run()).issue == 5
+
+
+def test_history_records_what_happened(tmp_path):
+    from office.store import Store
+    st = Store(tmp_path / "office.db")
+    st.add(5, "t")
+    st.claim()
+    st.fail(5, "тесты упали")
+    kinds = [r["kind"] for r in st.history(5)]
+    assert "queued" in kinds and "claimed" in kinds and "failed" in kinds
+
+
+def test_bot_uses_durable_store_not_memory(tmp_path):
+    bot = _bot(tmp_path)
+    assert asyncio.run(bot.enqueue(Task(5, "t"))) is True
+    assert asyncio.run(bot.enqueue(Task(5, "t"))) is False
+    assert (tmp_path / "office.db").exists()
+
+
+def test_one_task_is_never_claimed_twice_under_load(tmp_path):
+    """Десять потоков разбирают двадцать задач: ни одна не должна достаться двоим."""
+    import threading
+    from office.store import Store
+    st = Store(tmp_path / "office.db")
+    for n in range(20):
+        st.add(n, f"задача {n}")
+
+    taken, errors = [], []
+    guard = threading.Lock()
+
+    def worker():
+        while True:
+            try:
+                t = st.claim()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+                return
+            if t is None:
+                return
+            with guard:
+                taken.append(t.issue)
+
+    threads = [threading.Thread(target=worker) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, errors
+    assert sorted(taken) == list(range(20))   # все разобраны и ровно по одному разу
+
+
+def test_store_refuses_ancient_sqlite(tmp_path, monkeypatch):
+    """Атомарный захват задачи требует SQLite 3.35+. Лучше сказать сразу, чем падать потом."""
+    import sqlite3
+    import office.store as store
+    monkeypatch.setattr(store.sqlite3, "sqlite_version_info", (3, 30, 0), raising=False)
+    monkeypatch.setattr(store.sqlite3, "sqlite_version", "3.30.0", raising=False)
+    with pytest.raises(RuntimeError, match="3.35"):
+        store.Store(tmp_path / "old.db")
+
+
+# --- экономия токенов ---
+
+def test_agent_runs_on_the_configured_model():
+    args = agent_args(Settings(agent_cmd="claude", agent_model="sonnet"))
+    assert args[args.index("--model") + 1] == "sonnet"
+
+
+def test_model_flag_is_omitted_when_not_set():
+    assert "--model" not in agent_args(Settings(agent_cmd="claude", agent_model=""))
+
+
+def test_default_model_is_not_the_most_expensive(monkeypatch):
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    assert Settings().agent_model == "sonnet"
+
+
+def test_turn_limit_is_modest_by_default(monkeypatch):
+    monkeypatch.delenv("AGENT_MAX_TURNS", raising=False)
+    assert Settings().agent_max_turns == 20
+
+
+def test_thinking_budget_reaches_the_agent_process(tmp_path, monkeypatch):
+    """MAX_THINKING_TOKENS должен попадать в окружение агента, иначе настройка бесполезна."""
+    monkeypatch.delenv("MAX_THINKING_TOKENS", raising=False)
+    cfg = Settings(workspace=tmp_path / "ws", thinking_tokens="8000")
+    worker = Worker(cfg, object())
+    worker.repo_dir.mkdir(parents=True)
+    seen = {}
+    import asyncio as aio
+    real = aio.create_subprocess_exec
+
+    async def fake(*args, **kw):
+        seen.update(kw.get("env") or {})
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(aio, "create_subprocess_exec", fake)
+    asyncio.run(worker._run(sys.executable, "-c", "pass", check=False))
+    assert seen.get("MAX_THINKING_TOKENS") == "8000"
+
+
+def test_thinking_budget_absent_when_not_configured(tmp_path, monkeypatch):
+    monkeypatch.delenv("MAX_THINKING_TOKENS", raising=False)
+    cfg = Settings(workspace=tmp_path / "ws")
+    worker = Worker(cfg, object())
+    worker.repo_dir.mkdir(parents=True)
+    seen = {}
+    import asyncio as aio
+    real = aio.create_subprocess_exec
+
+    async def fake(*args, **kw):
+        seen.update(kw.get("env") or {})
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(aio, "create_subprocess_exec", fake)
+    asyncio.run(worker._run(sys.executable, "-c", "pass", check=False))
+    assert "MAX_THINKING_TOKENS" not in seen
+
+
+# --- проекты и автономность ---
+
+def test_repo_name_validation():
+    from office.bot import valid_repo
+    assert valid_repo("lymarartem/site") and valid_repo("a/b-c.d_e")
+    assert not valid_repo("site") and not valid_repo("a/b/c") and not valid_repo("a/")
+    assert not valid_repo("../etc") and not valid_repo("owner/re po")
+    assert not valid_repo("owner/..") and not valid_repo("./x") and not valid_repo(".hidden/x")
+
+
+def test_project_switch_changes_where_tasks_go(tmp_path):
+    bot = _bot(tmp_path)
+    assert bot.current_project()[0] == "o/r"            # из .env, пока проектов нет
+    bot.store.add_project("lymarartem/site", "main")
+    bot.store.set_active("lymarartem/site")
+    repo, base, auto = bot.current_project()
+    assert (repo, base, auto) == ("lymarartem/site", "main", False)
+
+
+def test_each_project_gets_its_own_clone_folder(tmp_path):
+    from office.worker import repo_slug
+    assert repo_slug("lymarartem/site") == "lymarartem__site"
+    assert "/" not in repo_slug("a/b") and "\\" not in repo_slug("a/b")
+
+
+def test_task_remembers_its_project_across_restart(tmp_path):
+    from office.store import Store
+    db = tmp_path / "office.db"
+    st = Store(db)
+    st.add(5, "сделать лендинг", "", repo="lymarartem/site", base="main")
+    st.close()
+    t = Store(db).claim()
+    assert t.repo == "lymarartem/site" and t.base == "main"
+
+
+def test_old_database_gets_new_columns(tmp_path):
+    """База, созданная до появления проектов, должна открыться без потерь."""
+    import sqlite3
+    db = tmp_path / "office.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE tasks (issue INTEGER PRIMARY KEY, title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        INSERT INTO tasks VALUES (7, 'старая', '', 'queued', 0, 1.0, 1.0);
+    """)
+    conn.commit(); conn.close()
+    from office.store import Store
+    t = Store(db).claim()
+    assert t.issue == 7 and t.repo == ""
+
+
+class AutoGH:
+    def __init__(self):
+        self.merged = []
+
+    def merge_pr(self, n, sha, repo=None):
+        self.merged.append((n, sha, repo))
+
+
+def _auto_bot(tmp_path, repo, autonomous=True):
+    bot = _bot(tmp_path)
+    bot.gh = AutoGH()
+    bot.store.add_project(repo, "main")
+    bot.store.set_active(repo)
+    bot.store.set_autonomous(repo, autonomous)
+    return bot
+
+
+def test_autonomous_project_merges_without_the_owner(tmp_path):
+    bot = _auto_bot(tmp_path, "lymarartem/site")
+    task = Task(5, "лендинг", repo="lymarartem/site")
+    res = Result(ok=True, pr_number=7, tests_passed=True, head_sha="abc1234")
+    assert asyncio.run(bot.try_auto_merge(task, res, "lymarartem/site"))
+    assert bot.gh.merged == [(7, "abc1234", "lymarartem/site")]
+
+
+def test_bots_own_repo_is_never_auto_merged(tmp_path):
+    """Сломанный PR в worker.py убивает систему, поэтому здесь только руками."""
+    bot = _auto_bot(tmp_path, "o/r")        # o/r — репозиторий самого бота из .env
+    task = Task(5, "правка бота", repo="o/r")
+    res = Result(ok=True, pr_number=7, tests_passed=True, head_sha="abc1234")
+    assert not asyncio.run(bot.try_auto_merge(task, res, "o/r"))
+    assert bot.gh.merged == []
+
+
+def test_auto_merge_off_by_default(tmp_path):
+    bot = _auto_bot(tmp_path, "lymarartem/site", autonomous=False)
+    res = Result(ok=True, pr_number=7, tests_passed=True, head_sha="abc1234")
+    assert not asyncio.run(bot.try_auto_merge(Task(5, "t", repo="lymarartem/site"),
+                                              res, "lymarartem/site"))
+
+
+def test_auto_merge_needs_green_tests(tmp_path):
+    """Красный PR не мёржится даже в автономном проекте: mergeable остаётся ложью."""
+    res = Result(ok=True, pr_number=7, tests_passed=False, head_sha="abc1234")
+    assert not res.mergeable
+
+
+def test_failed_auto_merge_falls_back_to_the_button(tmp_path):
+    bot = _auto_bot(tmp_path, "lymarartem/site")
+
+    class Broken(AutoGH):
+        def merge_pr(self, n, sha, repo=None):
+            raise RuntimeError("конфликт")
+
+    bot.gh = Broken()
+    res = Result(ok=True, pr_number=7, tests_passed=True, head_sha="abc1234")
+    assert not asyncio.run(bot.try_auto_merge(Task(5, "t", repo="lymarartem/site"),
+                                              res, "lymarartem/site"))
+
+
+# --- хук обрезки вывода ---
+
+def _hook(cmd):
+    import json
+    import subprocess
+    out = subprocess.run([sys.executable, "hooks/trim_output.py"],
+                         input=json.dumps({"tool_input": {"command": cmd}}),
+                         capture_output=True, text=True, encoding="utf-8",
+                         check=True).stdout
+    return json.loads(out)
+
+
+def test_hook_trims_noisy_commands():
+    patched = _hook("python -m pytest -q")
+    assert "tail -n" in patched["hookSpecificOutput"]["updatedInput"]["command"]
+
+
+def test_hook_leaves_quiet_commands_alone():
+    assert _hook("git status") == {}
+    assert _hook("ls tests") == {}
+
+
+def test_hook_does_not_touch_redirected_output():
+    assert _hook("npm test > out.txt") == {}
+
+
+def test_hook_survives_garbage_input():
+    import subprocess
+    out = subprocess.run([sys.executable, "hooks/trim_output.py"], input="не json",
+                         capture_output=True, text=True, encoding="utf-8",
+                         check=True).stdout
+    assert out.strip() == "{}"
