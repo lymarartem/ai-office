@@ -1,7 +1,9 @@
 """Telegram-пульт AI Office 2.0. Отвечает только владельцу."""
 import asyncio
 import logging
+import os
 import re
+import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -25,6 +27,8 @@ HELP = (
     "/projects — список проектов\n"
     "/project owner/repo [ветка] — переключиться или добавить\n"
     "/auto on|off — мёржить зелёные PR без меня (не для самого бота)\n"
+    "/log [номер] — что происходило\n"
+    "/health — состояние системы\n"
     "/help — эта справка"
 )
 
@@ -37,6 +41,18 @@ def valid_repo(name: str) -> bool:
     parts = name.split("/")
     return (len(parts) == 2 and all(parts)
             and all(REPO_PART.fullmatch(p) and p not in (".", "..") for p in parts))
+
+
+def folder_size_mb(path) -> int:
+    """Клоны проектов копятся и места не освобождают — пусть это видно."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total // 1024 // 1024
 
 
 def human_time(seconds: int) -> str:
@@ -99,6 +115,7 @@ class OfficeBot:
         self.current: Task | None = None
         self.exhausted: list[int] = []  # задачи, исчерпавшие лимит попыток
         self.poll_interval = 1.0
+        self.started = time.monotonic()
         self.owner = filters.User(user_id=cfg.owner_id)
 
     def build(self) -> Application:
@@ -112,6 +129,8 @@ class OfficeBot:
         app.add_handler(CommandHandler("projects", self.cmd_projects, filters=self.owner))
         app.add_handler(CommandHandler("project", self.cmd_project, filters=self.owner))
         app.add_handler(CommandHandler("auto", self.cmd_auto, filters=self.owner))
+        app.add_handler(CommandHandler("log", self.cmd_log, filters=self.owner))
+        app.add_handler(CommandHandler("health", self.cmd_health, filters=self.owner))
         app.add_handler(CallbackQueryHandler(self.on_button, pattern=r"^(merge|close):\d+$"))
         return app
 
@@ -246,6 +265,41 @@ class OfficeBot:
     async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("pong")
 
+    async def cmd_log(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        parts = (update.message.text or "").split()[1:]
+        if parts and parts[0].lstrip("#").isdigit():
+            issue = int(parts[0].lstrip("#"))
+            rows = await asyncio.to_thread(self.store.history, issue)
+            head = f"Журнал #{issue}"
+        else:
+            rows = await asyncio.to_thread(self.store.recent_events)
+            head = "Последние события"
+        if not rows:
+            await update.message.reply_text(f"{head}: пусто.")
+            return
+        lines = [head]
+        for r in rows:
+            when = time.strftime("%d.%m %H:%M", time.localtime(r["at"]))
+            issue_mark = "" if "issue" not in r.keys() else f" #{r['issue']}"
+            detail = (r["detail"] or "").replace("\n", " ")[:90]
+            lines.append(f"{when}{issue_mark} · {r['kind']}" + (f" · {detail}" if detail else ""))
+        await update.message.reply_text("\n".join(lines)[:3500])
+
+    async def cmd_health(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        counts = await asyncio.to_thread(self.store.counts)
+        repo, base, auto = self.current_project()
+        lines = [
+            f"Проект: {repo} ({base}){' · авто' if auto else ''}",
+            f"Модель: {self.cfg.agent_model or 'по умолчанию'} · "
+            f"песочница: {self.cfg.sandbox}",
+            f"Аптайм: {human_time(int(time.monotonic() - self.started))}",
+            f"Задачи: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "ни одной"),
+            f"Рабочая папка: {folder_size_mb(self.cfg.workspace)} МБ",
+        ]
+        if self.current:
+            lines.append(f"Сейчас: #{self.current.issue_number} · {self.worker.step or 'работаю'}")
+        await update.message.reply_text("\n".join(lines))
+
     async def cmd_status(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.current:
             await update.message.reply_text(
@@ -274,9 +328,6 @@ class OfficeBot:
         else:
             await update.message.reply_text(
                 f"#{number} сейчас между шагами, остановлю на следующем.")
-
-    async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.message.reply_text("pong")
 
     async def on_button(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
@@ -335,8 +386,12 @@ class OfficeBot:
             if stored is None:
                 await asyncio.sleep(self.poll_interval)
                 continue
+            previous = ""
+            if stored.attempts:
+                previous = await asyncio.to_thread(self.store.last_failure, stored.issue)
             task = Task(stored.issue, stored.title, stored.body,
-                        repo=stored.repo, base_branch=stored.base)
+                        repo=stored.repo, base_branch=stored.base,
+                        previous_error=previous)
             self.current = task
             try:
                 await app.bot.send_message(self.cfg.owner_id,
@@ -355,8 +410,10 @@ class OfficeBot:
             elif res.cancelled:
                 await asyncio.to_thread(self.store.cancel, task.issue_number)
             else:
-                n = await asyncio.to_thread(self.store.fail, task.issue_number,
-                                            res.error[:500])
+                detail = res.error or ""
+                if res.tests_passed is False and res.tests_output:
+                    detail = (detail + "\n" + res.tests_output).strip()
+                n = await asyncio.to_thread(self.store.fail, task.issue_number, detail[:1500])
                 if n >= self.store.limit:
                     text += (f"\n\n⛔ Попытка {n} из {self.store.limit}. "
                              "Больше сам браться не буду — почини причину "

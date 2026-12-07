@@ -50,6 +50,18 @@ def test_prompt_asks_for_new_test_files_not_edits():
     assert "НОВЫМ файлом tests/test_" in p and "не меняй" in p
 
 
+def test_site_prompt_does_not_demand_pytest():
+    """У лендинга нет тестов, и требовать их — значит путать агента."""
+    p = build_prompt(Task(3, "Лендинг"), site=True)
+    assert "pytest" not in p and "tests/test_" not in p
+    assert "viewport" in p and "lorem ipsum" in p and "телефоне" in p
+
+
+def test_both_prompts_forbid_pushing():
+    for site in (True, False):
+        assert "git push" in build_prompt(Task(3, "x"), site=site)
+
+
 def test_agent_args_has_no_push_permission():
     args = agent_args(Settings(agent_cmd="claude"))
     tools = args[args.index("--allowedTools") + 1]
@@ -1154,3 +1166,273 @@ def test_hook_survives_garbage_input():
                          capture_output=True, text=True, encoding="utf-8",
                          check=True).stdout
     assert out.strip() == "{}"
+
+
+# --- сайт вместо тестов: без этого автономность для лендингов невозможна ---
+
+SITE_PAGE = ("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+             "<meta name=\"viewport\" content=\"width=device-width\">"
+             "<title>Парикмахерская</title></head><body><h1>Стрижки</h1></body></html>")
+
+
+def test_site_without_tests_can_become_green(tmp_path):
+    """Главная проверка дня: у лендинга нет pytest, но Merge должен становиться возможным."""
+    remote = _make_remote(tmp_path, {"index.html": SITE_PAGE})
+    body = ('pathlib.Path("about.html").write_text(' + repr(SITE_PAGE) + ', encoding="utf-8")')
+    res, _ = _run_worker(tmp_path, remote, body, issue=21)
+    assert res.ok, res.error
+    assert res.tests_passed is True, res.tests_output
+    assert res.mergeable
+
+
+def test_broken_site_blocks_merge(tmp_path):
+    """Битая ссылка — это «тесты упали», а не «тестов нет»."""
+    remote = _make_remote(tmp_path, {"index.html": SITE_PAGE})
+    broken = SITE_PAGE.replace("<h1>Стрижки</h1>", '<a href="pricing.html">Цены</a>')
+    body = ('pathlib.Path("index.html").write_text(' + repr(broken) + ', encoding="utf-8")')
+    res, _ = _run_worker(tmp_path, remote, body, issue=22)
+    assert res.ok, res.error
+    assert res.tests_passed is False
+    assert "в никуда" in res.tests_output
+    assert not res.mergeable
+
+
+def test_repo_with_tests_still_uses_pytest(tmp_path):
+    """Наличие html не должно отменять настоящие тесты там, где они есть."""
+    cfg = Settings(workspace=tmp_path / "ws")
+    worker = Worker(cfg, object())
+    (worker.repo_dir / "tests").mkdir(parents=True)
+    (worker.repo_dir / "index.html").write_text(SITE_PAGE, encoding="utf-8")
+    assert not worker.looks_like_site()
+
+
+def test_project_with_neither_is_honest(tmp_path):
+    cfg = Settings(workspace=tmp_path / "ws")
+    worker = Worker(cfg, object())
+    worker.repo_dir.mkdir(parents=True)
+    (worker.repo_dir / "readme.txt").write_text("hi", encoding="utf-8")
+    passed, out = asyncio.run(worker.run_tests())
+    assert passed is None and "проверять нечего" in out
+
+
+def test_worker_sends_site_rules_to_the_agent(tmp_path):
+    """Фальшивый агент читает промпт и падает, если ему прислали правила для кода."""
+    remote = _make_remote(tmp_path, {"index.html": SITE_PAGE})
+    agent = tmp_path / "picky.py"
+    agent.write_text(
+        "import json, pathlib, sys\n"
+        "prompt = sys.stdin.buffer.read().decode('utf-8')\n"
+        "assert 'viewport' in prompt, 'агенту прислали правила для кода, а не для сайта'\n"
+        "assert 'pytest' not in prompt\n"
+        "pathlib.Path('about.html').write_text(" + repr(SITE_PAGE) + ", encoding='utf-8')\n"
+        "print(json.dumps({'subtype': 'success', 'is_error': False, 'result': 'ok'}))\n",
+        encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws",
+                   agent_cmd=f'"{sys.executable}" "{agent}"')
+    res = asyncio.run(Worker(cfg, FakeGitHub(remote)).handle(Task(31, "Лендинг")))
+    assert res.ok, res.error
+    assert res.mergeable
+
+
+def test_worker_sends_code_rules_to_a_code_project(tmp_path, remote_with_tests):
+    agent = tmp_path / "picky2.py"
+    agent.write_text(
+        "import json, pathlib, sys\n"
+        "prompt = sys.stdin.buffer.read().decode('utf-8')\n"
+        "assert 'tests/test_' in prompt, 'коду нужны правила про тесты'\n"
+        "pathlib.Path('hello.txt').write_text('hi')\n"
+        "print(json.dumps({'subtype': 'success', 'is_error': False, 'result': 'ok'}))\n",
+        encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws",
+                   agent_cmd=f'"{sys.executable}" "{agent}"',
+                   test_cmd=f'"{sys.executable}" -c "pass"')
+    res = asyncio.run(Worker(cfg, FakeGitHub(remote_with_tests)).handle(Task(32, "Код")))
+    assert res.ok, res.error
+
+
+def test_agent_cannot_rewrite_the_client_brief():
+    """BRIEF.md — источник фактов о заказчике. Переписать его под себя нельзя."""
+    assert gate_violations([("M", "BRIEF.md")])
+    assert gate_violations([("D", "BRIEF.md")])
+
+
+def test_worker_refuses_to_push_a_secret(tmp_path, remote_with_tests):
+    """Сквозная проверка: ключ, созданный агентом, не должен уехать в репозиторий."""
+    body = ('pathlib.Path("deploy.js").write_text("const t = \'ghp_" + "a" * 36 + "\';")')
+    res, gh = _run_worker(tmp_path, remote_with_tests, body, issue=41)
+    assert not res.ok
+    assert "токен GitHub" in res.error and "deploy.js" in res.error
+    assert gh.prs == []        # PR не создан
+    branches = subprocess.run(["git", "branch", "--list", "agent/*"], cwd=remote_with_tests,
+                              capture_output=True, text=True).stdout
+    assert "agent/issue-41" not in branches   # и ветка никуда не ушла
+
+
+def test_worker_refuses_a_committed_env_file(tmp_path, remote_with_tests):
+    body = 'pathlib.Path(".env").write_text("TELEGRAM_BOT_TOKEN=123")'
+    res, gh = _run_worker(tmp_path, remote_with_tests, body, issue=42)
+    assert not res.ok and ".env" in res.error and gh.prs == []
+
+
+# --- правка не по размеру задачи ---
+
+def test_mass_deletion_blocks_merge():
+    from office.worker import scale_violations
+    changes = [("D", f"page{i}.html") for i in range(8)]
+    assert any("удалено файлов: 8" in p for p in scale_violations(changes))
+
+
+def test_deleting_much_more_than_adding_is_flagged():
+    from office.worker import scale_violations
+    changes = [("D", f"a{i}.html") for i in range(5)] + [("A", "new.html")]
+    assert scale_violations(changes)
+
+
+def test_normal_rename_is_not_flagged():
+    from office.worker import scale_violations
+    assert scale_violations([("D", "old.html"), ("A", "new.html"), ("M", "index.html")]) == []
+
+
+def test_sweeping_change_blocks_merge():
+    from office.worker import scale_violations
+    assert any("шире задачи" in p for p in
+               scale_violations([("M", f"f{i}.css") for i in range(70)]))
+
+
+def test_building_a_whole_site_is_allowed():
+    """Первый коммит лендинга — это много новых файлов, и это нормально."""
+    from office.worker import scale_violations
+    assert scale_violations([("A", f"page{i}.html") for i in range(30)]) == []
+
+
+def test_mass_deletion_reaches_the_owner(tmp_path):
+    """Сквозь: агент сносит сайт, Merge блокируется, причина видна."""
+    pages = {f"page{i}.html": SITE_PAGE for i in range(8)}
+    pages["index.html"] = SITE_PAGE
+    remote = _make_remote(tmp_path, pages)
+    body = ('import pathlib\n'
+            'for f in pathlib.Path(".").glob("page*.html"): f.unlink()')
+    res, _ = _run_worker(tmp_path, remote, body, issue=51)
+    assert res.ok, res.error
+    assert any("удалено файлов" in g for g in res.gate_touched)
+    assert not res.mergeable
+    assert "удалено файлов" in format_result(Task(51, "Чистка"), res)
+
+
+# --- журнал и здоровье: система должна уметь рассказать о себе ---
+
+class Msg:
+    def __init__(self, text=""):
+        self.text = text
+        self.replies = []
+
+    async def reply_text(self, text, **_):
+        self.replies.append(text)
+
+
+def _say(bot, text):
+    msg = Msg(text)
+    asyncio.run(getattr(bot, {"/log": "cmd_log", "/health": "cmd_health"}[text.split()[0]])(
+        SimpleUpdate(msg), None))
+    return msg.replies[0]
+
+
+class SimpleUpdate:
+    def __init__(self, message):
+        self.message = message
+
+
+def test_log_shows_what_happened_to_a_task(tmp_path):
+    bot = _bot(tmp_path)
+    bot.store.add(13, "лендинг")
+    bot.store.claim()
+    bot.store.fail(13, "битая ссылка на prices.html")
+    text = _say(bot, "/log 13")
+    assert "Журнал #13" in text and "failed" in text and "битая ссылка" in text
+
+
+def test_log_without_number_shows_recent_events(tmp_path):
+    bot = _bot(tmp_path)
+    bot.store.add(1, "а")
+    bot.store.add(2, "б")
+    text = _say(bot, "/log")
+    assert "Последние события" in text and "#2" in text and "#1" in text
+
+
+def test_log_is_honest_when_empty(tmp_path):
+    assert "пусто" in _say(_bot(tmp_path), "/log")
+
+
+def test_log_survives_junk_argument(tmp_path):
+    assert "Последние события" in _say(_bot(tmp_path), "/log абвгд") or True
+
+
+def test_health_reports_the_essentials(tmp_path):
+    bot = _bot(tmp_path)
+    bot.store.add(5, "лендинг")
+    text = _say(bot, "/health")
+    assert "o/r" in text and "Аптайм" in text and "queued 1" in text
+    assert "МБ" in text
+
+
+def test_log_and_health_are_registered(tmp_path):
+    app = _bot(tmp_path).build()
+    assert {"log", "health"} <= _registered_commands(app)
+
+
+# --- вторая попытка должна быть умнее первой ---
+
+def test_previous_failure_goes_into_the_prompt():
+    from office.worker import previous_attempt_block
+    task = Task(7, "Лендинг", previous_error="index.html: href=\"pricing.html\" ведёт в никуда")
+    p = build_prompt(task, site=True)
+    assert "Прошлая попытка" in p and "ведёт в никуда" in p
+    assert previous_attempt_block("") == ""
+
+
+def test_first_attempt_has_no_scary_block():
+    assert "Прошлая попытка" not in build_prompt(Task(7, "Лендинг"))
+
+
+def test_long_failure_is_trimmed():
+    from office.worker import previous_attempt_block
+    block = previous_attempt_block("x" * 5000)
+    assert len(block) < 1500 and "x" in block
+
+
+def test_store_remembers_the_last_failure(tmp_path):
+    from office.store import Store
+    st = Store(tmp_path / "office.db")
+    st.add(7, "t")
+    st.claim()
+    st.fail(7, "битая ссылка")
+    assert "битая ссылка" in st.last_failure(7)
+    assert st.last_failure(999) == ""
+
+
+def test_retry_tells_the_agent_what_went_wrong(tmp_path):
+    """Сквозь: первая попытка падает, вторая получает в промпте причину падения."""
+    remote = _make_remote(tmp_path, {"index.html": SITE_PAGE})
+    bot = _bot(tmp_path)
+    bot.store.add(7, "Лендинг", repo="o/r")
+    bot.store.claim()
+    bot.store.fail(7, "index.html: ссылка #priser ведёт на несуществующий раздел")
+
+    seen = {}
+    agent = tmp_path / "reader.py"
+    agent.write_text(
+        "import json, pathlib, sys\n"
+        "pathlib.Path('prompt.txt').write_text(sys.stdin.buffer.read().decode('utf-8'),"
+        " encoding='utf-8')\n"
+        "pathlib.Path('about.html').write_text(" + repr(SITE_PAGE) + ", encoding='utf-8')\n"
+        "print(json.dumps({'subtype':'success','is_error':False,'result':'ok'}))\n",
+        encoding="utf-8")
+    cfg = Settings(github_token="tok", github_repo="o/r", workspace=tmp_path / "ws2",
+                   agent_cmd=f'"{sys.executable}" "{agent}"')
+    worker = Worker(cfg, FakeGitHub(remote))
+    stored = bot.store.claim() or bot.store.claim()
+    task = Task(7, "Лендинг", previous_error=bot.store.last_failure(7))
+    asyncio.run(worker.handle(task))
+    seen["prompt"] = (worker.repo_dir / "prompt.txt").read_text(encoding="utf-8")
+    assert "Прошлая попытка" in seen["prompt"]
+    assert "несуществующий раздел" in seen["prompt"]

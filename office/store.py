@@ -121,6 +121,25 @@ class Store:
                         (issue, time.time(), kind, detail[:2000]))
 
     @_locked
+    def last_failure(self, issue: int) -> str:
+        """Чем кончилась прошлая попытка. Без этого агент повторяет свою же ошибку."""
+        row = self.db.execute(
+            "SELECT detail FROM events WHERE issue=? AND kind IN ('failed','exhausted')"
+            " ORDER BY id DESC LIMIT 1", (issue,)).fetchone()
+        return (row["detail"] or "") if row else ""
+
+    @_locked
+    def recent_events(self, limit: int = 15) -> list[sqlite3.Row]:
+        """Последнее, что происходило в системе, независимо от задачи."""
+        return list(self.db.execute(
+            "SELECT issue, kind, detail, at FROM events ORDER BY id DESC LIMIT ?", (limit,)))
+
+    @_locked
+    def counts(self) -> dict[str, int]:
+        rows = self.db.execute("SELECT status, COUNT(*) n FROM tasks GROUP BY status")
+        return {r["status"]: r["n"] for r in rows}
+
+    @_locked
     def history(self, issue: int, limit: int = 20) -> list[sqlite3.Row]:
         return list(self.db.execute(
             "SELECT kind, detail, at FROM events WHERE issue=? ORDER BY id DESC LIMIT ?",

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from office.config import Settings
 from office.github import GitHub
+from office.secrets import scan as scan_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,8 @@ ALLOWED_TOOLS = [
     "Bash(python -m pytest:*)", "Bash(pytest:*)",
     "Bash(git status)", "Bash(git diff:*)", "Bash(ls:*)",
 ]
+
+WEBCHECK = Path(__file__).resolve().parent / "webcheck.py"
 
 
 def repo_slug(repo: str) -> str:
@@ -41,6 +44,7 @@ class Task:
     body: str = ""
     repo: str = ""          # пусто = репозиторий из .env
     base_branch: str = ""   # пусто = ветка из .env
+    previous_error: str = ""  # чем кончилась прошлая попытка, если она была
 
     @property
     def branch(self) -> str:
@@ -72,7 +76,7 @@ class Result:
 # --- гейт: то, чем мы проверяем агента, агент менять не должен ---
 
 GATE_CONFIG = {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py"}
-GATE_ENV = {"CLAUDE.md", "Dockerfile.agent", "setup.ps1"}
+GATE_ENV = {"CLAUDE.md", "Dockerfile.agent", "setup.ps1", "BRIEF.md"}
 _STATUS = re.compile(r"^[ACDMRTUXB]\d*$")
 
 
@@ -113,6 +117,26 @@ def gate_violations(changes: list[tuple[str, str]]) -> list[str]:
     return bad
 
 
+MAX_CHANGED_FILES = 60
+MAX_DELETED_FILES = 5
+
+
+def scale_violations(changes: list[tuple[str, str]]) -> list[str]:
+    """Правка не по размеру задачи. Удаление опаснее всего: его агент делает руками,
+    и восстановить файл после мёржа сложнее, чем откатить добавление."""
+    deleted = [p for s, p in changes if s.startswith("D")]
+    added = [p for s, p in changes if s.startswith("A")]
+    problems = []
+    if len(deleted) > MAX_DELETED_FILES:
+        shown = ", ".join(deleted[:5])
+        problems.append(f"удалено файлов: {len(deleted)} ({shown}…) — это слишком много")
+    elif deleted and len(deleted) > len(added) + 3:
+        problems.append(f"удалено больше, чем добавлено ({len(deleted)} против {len(added)})")
+    if len(changes) > MAX_CHANGED_FILES:
+        problems.append(f"затронуто файлов: {len(changes)} — правка шире задачи")
+    return problems
+
+
 def self_edit_warnings(changes: list[tuple[str, str]]) -> list[str]:
     """Правки кода самого бота не блокируют Merge (так бот развивает себя), но заметны."""
     if any(path.replace("\\", "/").startswith("office/") for _, path in changes):
@@ -133,19 +157,52 @@ def parse_name_status(raw: str) -> list[tuple[str, str]]:
     return out
 
 
-def build_prompt(task: Task) -> str:
+COMMON_RULES = (
+    "1. Сначала прочитай CLAUDE.md в корне репозитория и следуй ему.\n"
+    "2. Делай минимальное изменение, которое решает задачу.\n"
+)
+TAIL_RULES = (
+    "Не делай git commit и git push — это сделает система.\n"
+    "В конце коротко напиши, что изменил и почему.\n"
+)
+CODE_RULES = (
+    "3. Если меняешь логику — добавь тесты НОВЫМ файлом tests/test_*.py. "
+    "Существующие тесты, conftest.py, настройки pytest, CI, зависимости и CLAUDE.md "
+    "не меняй и не удаляй: если для задачи это нужно, объясни почему в итоге.\n"
+    "4. Запусти тесты и убедись, что они проходят.\n"
+    "5. "
+)
+SITE_RULES = (
+    "3. Это сайт. Пиши обычные HTML, CSS и, если нужно, немного JS без сборщиков "
+    "и внешних библиотек — страница должна открываться двойным кликом по файлу.\n"
+    "4. Обязательно: у страницы непустой <title>, у <html> есть lang, "
+    "есть <meta name=\"viewport\">, все ссылки и картинки ведут на существующие файлы, "
+    "у <img> есть alt. Текста-заглушки вроде lorem ipsum остаться не должно — "
+    "лучше напиши осмысленный текст на языке сайта.\n"
+    "5. Вёрстка должна нормально выглядеть на телефоне: это проверяется.\n"
+    "6. "
+)
+
+
+def previous_attempt_block(error: str, limit: int = 1200) -> str:
+    """Прошлая неудача в промпте: иначе агент честно повторит ту же ошибку."""
+    text = (error or "").strip()
+    if not text:
+        return ""
+    return ("ВАЖНО. Прошлая попытка по этой задаче провалилась вот так:\n"
+            f"{text[-limit:]}\n"
+            "Сначала разберись, почему так вышло, и не повторяй эту ошибку. "
+            "Если причина не в коде, а в окружении, скажи об этом прямо в итоге.\n\n")
+
+
+def build_prompt(task: Task, site: bool = False) -> str:
+    """Для сайта и для кода правила разные: у лендинга нет и не должно быть pytest."""
+    rules = COMMON_RULES + (SITE_RULES if site else CODE_RULES) + TAIL_RULES
     return (
         f"Задача из GitHub issue #{task.issue_number}: {task.title}\n\n"
         f"{task.body.strip() or '(описания нет)'}\n\n"
-        "Правила:\n"
-        "1. Сначала прочитай CLAUDE.md в корне репозитория и следуй ему.\n"
-        "2. Делай минимальное изменение, которое решает задачу.\n"
-        "3. Если меняешь логику — добавь тесты НОВЫМ файлом tests/test_*.py. "
-        "Существующие тесты, conftest.py, настройки pytest, CI, зависимости и CLAUDE.md "
-        "не меняй и не удаляй: если для задачи это нужно, объясни почему в итоге.\n"
-        "4. Запусти тесты и убедись, что они проходят.\n"
-        "5. Не делай git commit и git push — это сделает система.\n"
-        "6. В конце коротко напиши, что изменил и почему."
+        + previous_attempt_block(task.previous_error)
+        + "Правила:\n" + rules
     )
 
 
@@ -351,9 +408,20 @@ class Worker:
     def sandboxed(self, args: list[str]) -> list[str]:
         return docker_wrap(self.cfg, self.repo_dir, args) if self.cfg.sandbox == "docker" else args
 
+    def looks_like_site(self) -> bool:
+        """Статический сайт: html есть, а тестов нет."""
+        if (self.repo_dir / "tests").exists():
+            return False
+        return any(self.repo_dir.glob("**/*.html")) or any(self.repo_dir.glob("*.htm"))
+
     async def run_tests(self) -> tuple[bool | None, str]:
+        if self.looks_like_site():
+            # у лендинга нет pytest, но «готово» всё равно надо чем-то подтверждать
+            code, out = await self._run(sys.executable, str(WEBCHECK), str(self.repo_dir),
+                                        timeout=120, check=False)
+            return code == 0, out[-1500:]
         if not (self.repo_dir / "tests").exists():
-            return None, "Папки tests/ нет — тесты пропущены."
+            return None, "Ни тестов, ни html — проверять нечего."
         test_cmd = normalize_test_cmd(self.cfg.test_cmd, sys.executable)
         if self.cfg.sandbox == "docker":
             # в чистом контейнере сначала ставим зависимости проекта
@@ -390,7 +458,7 @@ class Worker:
             self.step = "агент пишет код"
             res.log.append("Агент работает")
             code, out = await self._run(*self.sandboxed(agent_args(self.cfg)),
-                                        stdin=build_prompt(task),
+                                        stdin=build_prompt(task, self.looks_like_site()),
                                         timeout=self.cfg.agent_timeout, check=False)
             agent_ok, res.summary = parse_agent_output(out)
             if code != 0 or not agent_ok:
@@ -408,7 +476,16 @@ class Worker:
 
             await self._run("git", "add", "-A")
             changes = await self.changed_files(base_sha)
-            res.gate_touched = gate_violations(changes)
+
+            # Досмотр до коммита: отправленный в публичный репозиторий ключ уже не вернуть
+            if leaks := scan_secrets(self.repo_dir, changes):
+                await self._run("git", "reset", "HEAD", "--", ".", check=False)
+                res.error = ("🚨 Ничего не отправил: в изменениях нашлось то, "
+                             "чего в репозитории быть не должно.\n"
+                             + "\n".join(f"- {x}" for x in leaks[:10]))
+                return res
+
+            res.gate_touched = gate_violations(changes) + scale_violations(changes)
             res.warnings = self_edit_warnings(changes)
             await self._run("git", "-c", "user.name=AI Office Agent",
                             "-c", "user.email=agent@ai-office.local",
