@@ -18,7 +18,7 @@ npm install -g @anthropic-ai/claude-code   # нужен Node.js
 claude                                     # один раз войти через подписку, потом /exit
 
 copy .env.example .env                     # заполнить токены
-python -m pytest -q tests                  # должно быть 124 passed
+python -m pytest -q tests                  # должно быть 127 passed
 python -m office
 ```
 
@@ -29,6 +29,7 @@ python -m office
 |---|---|
 | `/task <заголовок>` + описание с новой строки | создать задачу |
 | `/queue` | что сейчас в работе |
+| `/ping` | проверить, что бот жив |
 | `/status` | этап, сколько идёт, какая попытка |
 | `/cancel` | остановить текущую задачу |
 | `/projects` | список проектов |

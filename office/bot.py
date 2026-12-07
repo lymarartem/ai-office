@@ -18,6 +18,7 @@ HELP = (
     "AI Office 2.0\n\n"
     "/task <что сделать> — создать задачу для агента\n"
     "   первая строка = заголовок, остальное = описание\n"
+    "/ping — проверить, что бот жив\n"
     "/status — что происходит прямо сейчас\n"
     "/cancel — отменить текущую задачу\n"
     "/queue — что в очереди\n"
@@ -105,6 +106,7 @@ class OfficeBot:
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=self.owner))
         app.add_handler(CommandHandler("task", self.cmd_task, filters=self.owner))
         app.add_handler(CommandHandler("queue", self.cmd_queue, filters=self.owner))
+        app.add_handler(CommandHandler("ping", self.cmd_ping, filters=self.owner))
         app.add_handler(CommandHandler("status", self.cmd_status, filters=self.owner))
         app.add_handler(CommandHandler("cancel", self.cmd_cancel, filters=self.owner))
         app.add_handler(CommandHandler("projects", self.cmd_projects, filters=self.owner))
@@ -240,6 +242,9 @@ class OfficeBot:
         await asyncio.to_thread(self.store.set_autonomous, repo, want)
         await update.message.reply_text(
             f"{repo}: автомерж {'включён — зелёные PR уйдут в ветку сами' if want else 'выключен'}")
+
+    async def cmd_ping(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("pong")
 
     async def cmd_status(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.current:
