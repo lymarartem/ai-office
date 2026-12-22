@@ -4,6 +4,7 @@
 Git, push и PR делает сам воркер — у агента нет доступа к токену GitHub.
 """
 import asyncio
+import base64
 import fnmatch
 import json
 import logging
@@ -545,7 +546,13 @@ TESTS_NOT_RUN = ("no module named pytest", "is not recognized", "not found",
 
 
 def tests_failed_to_start(out: str) -> bool:
-    """Отличает «тесты упали» от «тесты не удалось запустить»."""
+    """Отличает «тесты упали» от «тесты не удалось запустить».
+
+    Итоговая строка раннера сильнее слов-примет: «404 not found» в тексте
+    упавшего теста раньше превращало красный прогон в «тесты не прогонялись».
+    """
+    if testcount.has_verdict(out):
+        return False
     low = out.lower()
     return any(m in low for m in TESTS_NOT_RUN)
 
@@ -825,6 +832,34 @@ def agent_env(source: dict[str, str] | None = None) -> dict[str, str]:
     return keep
 
 
+GIT_HOST = "https://github.com/"
+GIT_NETWORK = ("clone", "fetch", "push")
+
+
+def git_auth_env(token: str, no_hooks: Path) -> dict[str, str]:
+    """Доступ к GitHub на одну команду git — через окружение, мимо диска и argv.
+
+    Раньше токен стоял в адресе клона, git сохранял его в .git/config, и агент мог
+    прочитать его обычным Read. Заголовок привязан к адресу GitHub, другим хостам он
+    не уходит. Хуки выключены: они получили бы это же окружение, а записать хук в
+    .git мог код, который агент запускал под видом тестов. Пустых значений здесь быть
+    не должно: на Windows пустая переменная может не дойти до git, и он откажется
+    работать. Окна входа тоже запрещены — отвечать на них некому.
+    """
+    if not token:
+        return {}
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    pairs = [
+        (f"http.{GIT_HOST}.extraHeader", f"Authorization: Basic {basic}"),
+        ("core.hooksPath", str(no_hooks)),
+    ]
+    env = {"GIT_CONFIG_COUNT": str(len(pairs)), "GIT_TERMINAL_PROMPT": "0",
+           "GCM_INTERACTIVE": "never"}
+    for i, (key, value) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
+    return env
+
+
 class Worker:
     def __init__(self, cfg: Settings, gh: GitHub, chosen_check=None, slot: int = 0,
                  lock: asyncio.Lock | None = None, form_action=None,
@@ -930,6 +965,9 @@ class Worker:
         env = {**agent_env(), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         if self.cfg.thinking_tokens:
             env["MAX_THINKING_TOKENS"] = self.cfg.thinking_tokens
+        if len(args) > 1 and args[0] == "git" and args[1] in GIT_NETWORK:
+            # Папки нет и не будет: git не найдёт в ней ни одного хука.
+            env |= git_auth_env(self.cfg.github_token, self.cfg.workspace / "no-hooks")
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=str(cwd or self.repo_dir), env=env,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
@@ -1003,6 +1041,13 @@ class Worker:
             await self._run("git", "clone",
                             self.gh.clone_url(self.cfg.github_token, repo),
                             str(self.repo_dir), cwd=self.repo_dir.parent, timeout=600)
+        else:
+            # Клоны до v46 хранят токен в адресе origin. Убираем до запуска агента.
+            _, url = await self._run("git", "config", "--get", "remote.origin.url",
+                                     check=False, stdout_only=True)
+            clean = re.sub(r"^(https?://)[^/@]*@", r"\1", url.strip())
+            if clean != url.strip():
+                await self._run("git", "remote", "set-url", "origin", clean)
         await self._run("git", "fetch", "origin", base)
         # Прерванный прогон оставляет рабочую копию грязной, и обычный checkout падает,
         # блокируя все следующие задачи. --force выбрасывает такой мусор.

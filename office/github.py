@@ -101,8 +101,12 @@ class GitHub:
                 for i in items if "pull_request" not in i]
 
     def has_open_pr(self, branch: str) -> bool:
-        owner = self.repo.split("/")[0]
-        items = self._call("GET", "/pulls", (200,),
+        """Открыт ли PR из ветки. Ветки agent/issue-N есть у каждого проекта, поэтому
+        чужой проект указывают явно: «owner/repo:ветка» (в имени ветки «:» запрещено)."""
+        repo, _, branch = branch.rpartition(":")
+        repo = repo or self.repo
+        owner = repo.split("/")[0]
+        items = self._call("GET", "/pulls", (200,), repo=repo,
                            params={"state": "open", "head": f"{owner}:{branch}"})
         return bool(items)
 
@@ -150,4 +154,6 @@ class GitHub:
         self._call("PATCH", f"/pulls/{number}", (200,), repo=repo, json={"state": "closed"})
 
     def clone_url(self, token: str, repo: str | None = None) -> str:
-        return f"https://x-access-token:{token}@github.com/{repo or self.repo}.git"
+        """Адрес без токена: git пишет его в .git/config рабочей копии, а её читает
+        агент. Токен git получает через окружение — см. worker.git_auth_env."""
+        return f"https://github.com/{repo or self.repo}.git"

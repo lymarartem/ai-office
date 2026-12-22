@@ -46,6 +46,23 @@ NOTHING_RAN: tuple[re.Pattern[str], ...] = (
 )
 
 
+# Итог с упавшими: раннер запустился и дошёл до конца. Только целые итоговые
+# строки, а не слово «failed» где угодно: оно бывает и в ошибке запуска.
+FAILED_VERDICT: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:=+ )?[1-9]\d* failed\b.* in [\d.]+s", re.M),            # pytest
+    re.compile(r"^\s*tests:\s+(?:\d+\s+\w+,\s+)*?[1-9]\d*\s+failed\b", re.I | re.M),  # jest
+    re.compile(r"^\s*[1-9]\d*\s+failing\b", re.M),                            # mocha
+    re.compile(r"^\s*[#ℹ]\s*fail\s+[1-9]\d*\s*$", re.M),                      # node --test
+    re.compile(r"^test result: FAILED\.", re.M),                               # cargo
+    re.compile(r"^--- FAIL:", re.M),                                           # go
+)
+
+
+def has_verdict(out: str) -> bool:
+    """Раннер отчитался об упавших тестах, то есть тесты точно запускались."""
+    return any(p.search(out or "") for p in FAILED_VERDICT)
+
+
 def ran_nothing(out: str) -> bool:
     """Прямое заявление инструмента, что проверять было нечего."""
     return any(p.search(out) for p in NOTHING_RAN)
