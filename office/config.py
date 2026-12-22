@@ -10,6 +10,33 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
+# Папки, которые чужой процесс синхронизирует у нас под руками. Рабочая копия
+# внутри такой папки — причина, по которой `git clean` возвращает ошибку, а
+# запись может встать на минуты: клиент держит открытым каталог, который мы в
+# этот момент перезаписываем. Эта же связка — главный подозреваемый по
+# зависанию 7 декабря. Имя ищем по частям пути, а не по подстроке: «mydropbox»
+# и «project-onedrive-notes» синхронизацией не управляют. А вот «OneDrive -
+# Contoso» и «OneDrive-Personal» — настоящие корни клиента, поэтому имя с
+# приставкой через пробел или дефис считаем своим. Лишнее предупреждение стоит
+# одной строки в /health, пропущенное — вечера на поиск причины.
+CLOUD_FOLDERS = ("onedrive", "dropbox", "google drive", "googledrive",
+                 "yandexdisk", "yandex.disk", "icloud drive", "mobile documents",
+                 "creative cloud files", "mega", "pcloudrive")
+
+
+def cloud_folder(path: Path) -> str:
+    """Имя синхронизирующего сервиса, если путь лежит внутри его папки, иначе ''."""
+    # Разметку пути берём как есть: Path на Linux не делит C:\\...\\OneDrive\\x,
+    # а проверять windows-путь нам надо именно на Linux, в тестах.
+    parts = path.parts if hasattr(path, "parts") else Path(path).parts
+    for part in parts:
+        bare = part.lower().lstrip("._")
+        for name in CLOUD_FOLDERS:
+            if bare == name or bare.startswith(name + " ") or bare.startswith(name + "-"):
+                return part
+    return ""
+
+
 def _int(name: str, default: int) -> int:
     raw = os.getenv(name, "").strip()
     return int(raw) if raw else default
@@ -25,10 +52,48 @@ class Settings:
     workspace: Path = field(
         default_factory=lambda: Path(os.getenv("WORKSPACE_DIR", str(BASE_DIR / "workspace")))
     )
+    # Сколько задач агент ведёт одновременно. Единица — прежнее поведение: одна
+    # задача, один агент. Больше имеет смысл, только если хватает памяти: пик
+    # одного прогона видно в /stats, и три таких должны влезть с запасом.
+    parallel: int = field(
+        default_factory=lambda: max(1, min(8, int(os.getenv("AGENT_PARALLEL", "1") or 1))))
+
+    # Второй взгляд на готовый PR от агента, который его не писал. Стоит
+    # отдельного прогона на каждую задачу, поэтому по умолчанию выключен:
+    # включать стоит по цифре — сколько раз он нашёл то, чего не нашёл гейт.
+    review_pr: bool = field(
+        default_factory=lambda: os.getenv("REVIEW_PR", "").strip().lower()
+        in ("1", "true", "yes", "да"))
+
+    # Суточный потолок расходов агента в долларах. 0 — без потолка. Бот, который
+    # берёт задачи сам и круглосуточно, без этого превращается в счётчик: узнаёшь
+    # о сумме из выписки, а не от него.
+    daily_limit_usd: float = field(
+        default_factory=lambda: float(os.getenv("DAILY_LIMIT_USD", "0") or 0))
+    # Сколько памяти должно быть свободно, чтобы взять задачу, в мегабайтах.
+    # Пик одного прогона на ноутбуке — 1,3 ГБ; 0 — не проверять.
+    min_free_ram_mb: int = field(default_factory=lambda: _int("MIN_FREE_RAM_MB", 1500))
+    # Один проход самокритики сайта по собственным снимкам: лишний вызов агента,
+    # зато самый заметный скачок качества. 0 — выключить.
+    design_review: bool = field(
+        default_factory=lambda: os.getenv("DESIGN_REVIEW", "1").strip().lower()
+        not in ("0", "false", "no", "off"))
+    design_review_turns: int = field(default_factory=lambda: _int("DESIGN_REVIEW_TURNS", 8))
+    # Что самокритике можно: REVIEW_ONLY — только замечания, SCOPED_FIX — правки лишь
+    # в файлах самой задачи, FULL_REFINEMENT — вся доработка. Включает владелец в .env.
+    design_review_mode: str = field(
+        default_factory=lambda: (os.getenv("DESIGN_REVIEW_MODE", "SCOPED_FIX").strip().upper()
+                                 if os.getenv("DESIGN_REVIEW_MODE", "SCOPED_FIX").strip().upper()
+                                 in ("REVIEW_ONLY", "SCOPED_FIX", "FULL_REFINEMENT")
+                                 else "SCOPED_FIX"))
     agent_cmd: str = field(default_factory=lambda: os.getenv("AGENT_CMD", "claude"))
     # Модель агента. Sonnet справляется с большинством задач и заметно дешевле Opus.
     # Пусто = решает сам Claude Code по своим настройкам.
     agent_model: str = field(default_factory=lambda: os.getenv("AGENT_MODEL", "sonnet").strip())
+    # Планировщик и ревью только читают: им часто хватает модели попроще (haiku).
+    # Пусто = та же модель, что AGENT_MODEL, то есть поведение как в v43.
+    plan_model: str = field(default_factory=lambda: os.getenv("PLAN_MODEL", "").strip())
+    review_model: str = field(default_factory=lambda: os.getenv("REVIEW_MODEL", "").strip())
     # Потолок размышлений для моделей с фиксированным бюджетом. Пусто = не трогаем.
     thinking_tokens: str = field(default_factory=lambda: os.getenv("MAX_THINKING_TOKENS", "").strip())
     agent_timeout: int = field(default_factory=lambda: _int("AGENT_TIMEOUT_SEC", 1800))

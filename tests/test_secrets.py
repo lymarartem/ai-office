@@ -1,6 +1,7 @@
 """Досмотр перед коммитом: утёкший в публичный репозиторий ключ уже не отозвать."""
 import pytest
 
+from office import secrets
 from office.secrets import scan, scan_path
 
 TOKENS = [
@@ -74,3 +75,23 @@ def test_scan_walks_all_changes(tmp_path):
     (tmp_path / "bad.js").write_text("key='ghp_" + "z" * 36 + "'", encoding="utf-8")
     problems = scan(tmp_path, [("A", "ok.html"), ("A", "bad.js")])
     assert len(problems) == 1 and "bad.js" in problems[0]
+
+
+def test_telegram_token_redacted_inside_api_url():
+    """Единственное место, где токен бота реально оказывается в тексте.
+
+    httpx кладёт в сообщение исключения полный URL запроса, а в URL бота токен
+    стоит сразу после "bot". Прежний шаблон начинался с \\b, границы слова между
+    "t" и цифрой нет, и именно этот случай проходил мимо. Проверка не опирается
+    на окружение: у сторожа токена в env нет, а crash.log он пишет.
+    """
+    token = "8123456789:AAFxxYYzzWWqq-1234567890abcdefGHI"
+    text = f"NetworkError at https://api.telegram.org/bot{token}/sendMessage"
+    out = secrets.redact(text)
+    assert token not in out
+    assert "api.telegram.org" in out
+
+
+def test_long_number_is_not_mistaken_for_a_token():
+    text = "order 12345 total 998877665544332211 units"
+    assert secrets.redact(text) == text

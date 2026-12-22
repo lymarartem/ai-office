@@ -38,11 +38,19 @@ class SingleInstance:
             self._lock(fh)
         except OSError as e:
             fh.close()
-            raise AlreadyRunning(
-                f"Бот уже запущен (замок {self.path}). Закрой то окно или заверши тот процесс."
-            ) from e
+            raise AlreadyRunning(self._busy_message()) from e
         self._fh = fh
         self._write_pid(fh)
+
+    def _busy_message(self) -> str:
+        """Человеку нужно знать, какое именно окно закрывать, а не что «замок занят»."""
+        owner = self.pid()
+        if owner is None:
+            return (f"Бот уже запущен (замок {self.path}), но чей процесс — определить не вышло. "
+                    "Закрой окно, в котором он работает.")
+        kill = (f"Stop-Process -Id {owner}" if os.name == "nt" else f"kill {owner}")
+        return (f"Бот уже запущен, процесс {owner}. Закрой то окно, где он крутится, "
+                f"или заверши его: {kill}")
 
     def _lock(self, fh) -> None:
         if os.name == "nt":
