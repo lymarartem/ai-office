@@ -235,6 +235,31 @@ def clip(text: str, limit: int = SUMMARY_SHOWN) -> str:
     return text[:cut if cut > 0 else limit].rstrip() + "\n… (дальше — в описании PR)"
 
 
+# Предел сообщения Telegram. Длиннее он не режет, а отвергает целиком — вместе с кнопкой.
+MESSAGE_LIMIT = 4096
+
+
+def _units(text: str) -> int:
+    """Длина, как её считает Telegram: в знаках UTF-16, эмодзи занимает два."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def fit_message(text: str, limit: int = MESSAGE_LIMIT) -> str:
+    """Ужать до предела, вырезав середину: в начале — о какой задаче речь, в конце —
+    исход проверок и ссылка на PR, а подробности есть в самом PR."""
+    if _units(text) <= limit:
+        return text
+    cut = "\n\n…(середина вырезана, полностью — в PR)…\n\n"
+    room = limit - _units(cut)
+    head = text[:room // 3]
+    while _units(head) > room // 3:
+        head = head[:-1]
+    tail = text[-(room - room // 3):]
+    while _units(tail) > room - room // 3:
+        tail = tail[1:]
+    return head + cut + tail
+
+
 def format_result(task: Task, res: Result) -> str:
     if getattr(res, "cancelled", False):
         return f"🛑 Задача #{task.issue_number} отменена\n{task.title}"
@@ -321,7 +346,9 @@ class OfficeBot:
         self.workers = [Worker(cfg, self.gh, self.store.test_cmd, slot=i,
                                form_action=self.store.form_action,
                                project_mode=self.store.mode,
-                               approved_images=self.store.approved_images)
+                               approved_images=self.store.approved_images,
+                               project_base=self.base_of,
+                               add_spend=self.store.add_spend)
                         for i in range(cfg.parallel)]
         self.running: dict[int, tuple[Task, Worker]] = {}
         self.exhausted: list[int] = []  # задачи, исчерпавшие лимит попыток
@@ -1344,12 +1371,36 @@ class OfficeBot:
         self._jobs.add(job)
         job.add_done_callback(self._jobs.discard)
 
+    def base_of(self, repo: str) -> str:
+        """Основная ветка проекта. Незнакомый проект — ветка из .env."""
+        return next((r["base_branch"] for r in self.store.projects() if r["repo"] == repo),
+                    self.cfg.base_branch)
+
+    # Паузы между попытками отправить сообщение, секунды
+    SAY_RETRIES = (2.0, 10.0, 30.0)
+
+    async def _say(self, tg, text: str, retries: tuple[float, ...] = (), **kw) -> bool:
+        """Написать владельцу. Исключений не бросает: связь с Telegram — не повод
+        терять задачу. False — не доставлено, причина в логе."""
+        text = fit_message(text)
+        for pause in (*retries, None):
+            try:
+                await tg.send_message(self.cfg.owner_id, text, **kw)
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Сообщение владельцу не отправилось: %s", redact(str(e)))
+            if pause is not None:
+                await asyncio.sleep(pause)
+        logger.error("Сообщение владельцу потеряно: %s", redact(text[:300]))
+        return False
+
     async def _work(self, app: Application, task: Task, worker: Worker) -> None:
         """Одна задача от начала до конца. Исключения наружу не выпускает."""
         try:
             try:
-                await app.bot.send_message(self.cfg.owner_id,
-                                           f"⚙️ Беру #{task.issue_number}: {task.title}")
+                # Не дошло — работаем дальше: раньше обрыв связи здесь засчитывался
+                # задаче как провал, и три обрыва снимали её, ни разу не запустив.
+                await self._say(app.bot, f"⚙️ Беру #{task.issue_number}: {task.title}")
                 res = await worker.handle(task)
             except Exception as e:  # noqa: BLE001 — одна задача не валит остальные
                 logger.exception("Задача #%s не доехала", task.issue_number)
@@ -1367,7 +1418,13 @@ class OfficeBot:
             # Второй взгляд — после PR и до кнопки: смотреть уже есть на что, а
             # исправить по дороге нельзя, и значит это именно взгляд со стороны.
             if res.ok and res.pr_number and self.cfg.review_pr:
-                look = await worker.review(task)
+                try:
+                    look = await worker.review(task)
+                except Exception:  # noqa: BLE001 — мнение со стороны необязательно
+                    # Раньше сбой здесь уносил всё: PR открыт, а задача навсегда
+                    # «в работе», без сообщения и без кнопки.
+                    logger.exception("Ревью #%s не состоялось", task.issue_number)
+                    look = None
                 if look is not None:
                     await offthread.run(self.store.log, task.repo, task.issue_number,
                                         "review", f"замечаний: {len(look.notes)}",
@@ -1397,8 +1454,8 @@ class OfficeBot:
                              f"через {int(self.store.RETRY_AFTER // 60)} мин.")
             buttons, extra = await self.settle(task, res, app.bot)
             text += extra
-            await app.bot.send_message(self.cfg.owner_id, text, reply_markup=buttons,
-                                       disable_web_page_preview=True)
+            await self._say(app.bot, text, self.SAY_RETRIES, reply_markup=buttons,
+                            disable_web_page_preview=True)
             await self.send_shots(app.bot, res)
         except asyncio.CancelledError:
             raise
