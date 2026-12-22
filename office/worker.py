@@ -34,11 +34,26 @@ logger = logging.getLogger(__name__)
 # три чужие страницы с выдуманными контактами остались в PR и заблокировали
 # Merge. git rm трогает только файлы под git внутри репозитория, удаление видно
 # в PR, а массовое удаление и удаление тестов ловят scale_violations и шлюз.
+# Read, Edit и Write здесь нет намеренно. В рабочей папке они доступны и так (чтение —
+# всегда, правки — режим acceptEdits), а голое имя в этом списке открывает их для
+# ВСЕГО диска: агент читал .env бота и мог писать в его код. Поиск, наоборот, надо
+# назвать, иначе Claude Code его не выдаёт; «./**» оставляет его внутри проекта.
 ALLOWED_TOOLS = [
-    "Read", "Edit", "Write", "Glob", "Grep",
+    "Glob(./**)", "Grep(./**)",
     "Bash(python -m pytest:*)", "Bash(pytest:*)",
     "Bash(git status)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(git rm:*)",
 ]
+
+# Файлы с ключами, которые агенту не открываем нигде, даже внутри проекта. Запрет
+# сильнее любого разрешения и действует и на Grep с Glob. Нужен и рабочему агенту,
+# и планировщику с ревью: у тех чтение разрешено без границ папки.
+# «//» — от корня диска, на Windows это любой диск; «~» — папка владельца.
+SECRET_PATHS = (
+    "//**/.env", "//**/.env.local", "//**/.env.production", "//**/.git-credentials",
+    "//**/*.pem", "//**/id_rsa", "//**/id_ed25519", "~/.ssh/**", "~/.aws/**",
+    "~/.config/gh/**", "~/AppData/Roaming/GitHub CLI/**", "~/.claude/.credentials.json",
+)
+DENIED_TOOLS = [f"{tool}({path})" for path in SECRET_PATHS for tool in ("Read", "Edit")]
 
 # Чем агенту можно прогнать тесты, по стеку проекта. Раньше было только pytest,
 # и на npm-проектах агент не мог проверить себя: сайт agency-site получил три
@@ -606,6 +621,7 @@ def review_args(cfg: Settings) -> list[str]:
         "--max-turns", str(min(cfg.agent_max_turns, REVIEW_MAX_TURNS)),
         "--permission-mode", "plan",
         "--allowedTools", ",".join(reviewer.REVIEW_TOOLS),
+        "--disallowedTools", ",".join(DENIED_TOOLS),
     ]
     if (model := cfg.review_model or cfg.agent_model):
         args += ["--model", model]
@@ -625,6 +641,7 @@ def plan_args(cfg: Settings) -> list[str]:
         "--max-turns", str(min(cfg.agent_max_turns, PLAN_MAX_TURNS)),
         "--permission-mode", "plan",
         "--allowedTools", ",".join(planner.PLAN_TOOLS),
+        "--disallowedTools", ",".join(DENIED_TOOLS),
     ]
     if (model := cfg.plan_model or cfg.agent_model):
         args += ["--model", model]
@@ -639,6 +656,7 @@ def agent_args(cfg: Settings, check: "Check | None" = None) -> list[str]:
         "--max-turns", str(cfg.agent_max_turns),
         "--permission-mode", "acceptEdits",
         "--allowedTools", ",".join(agent_tools(check)),
+        "--disallowedTools", ",".join(DENIED_TOOLS),
     ]
     if cfg.agent_model:
         args += ["--model", cfg.agent_model]  # дешевле, чем модель по умолчанию
