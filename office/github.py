@@ -110,6 +110,17 @@ class GitHub:
                            params={"state": "open", "head": f"{owner}:{branch}"})
         return bool(items)
 
+    def open_agent_prs(self, repo: str | None = None) -> list[tuple[int, int]]:
+        """Открытые PR агента: (номер PR, номер задачи из ветки agent/issue-N)."""
+        items = self._call("GET", "/pulls", (200,), repo=repo,
+                           params={"state": "open", "per_page": 100})
+        out = []
+        for pr in items if isinstance(items, list) else []:
+            ref = (pr.get("head") or {}).get("ref", "")
+            if ref.startswith("agent/issue-") and ref[len("agent/issue-"):].isdigit():
+                out.append((int(pr["number"]), int(ref[len("agent/issue-"):])))
+        return out
+
     def comment(self, number: int, text: str, repo: str | None = None) -> None:
         self._call("POST", f"/issues/{number}/comments", (201,), repo=repo,
                    json={"body": text})

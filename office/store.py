@@ -389,6 +389,16 @@ class Store:
         return True
 
     @_locked
+    def peek(self) -> tuple[str, int] | None:
+        """Какую задачу claim взял бы следующей — ничего не меняя (v52)."""
+        row = self.db.execute(
+            "SELECT repo, issue FROM tasks WHERE status=?"
+            "  AND (attempts = 0 OR updated_at <= ?)"
+            "  ORDER BY created_at, issue LIMIT 1",
+            (QUEUED, time.time() - self.RETRY_AFTER)).fetchone()
+        return (row["repo"], row["issue"]) if row else None
+
+    @_locked
     def claim(self) -> StoredTask | None:
         """Берёт самую старую задачу из очереди и помечает её выполняющейся.
 

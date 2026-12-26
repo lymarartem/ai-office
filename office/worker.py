@@ -82,6 +82,28 @@ def can_self_test(check: "Check | None") -> bool:
     return check is not None and check.kind in TEST_TOOLS
 
 
+# v52: новый проект. В пустом репозитории (только README) или в сайте без тестов
+# проверки ещё нет — и агенту не давали даже `npm test`. На konsept-frisor каждая
+# задача сдавалась с пунктом «тесты проходят: не подтверждено, запуск недоступен»,
+# и Merge блокировался, хотя система следом прогоняла 16 зелёных тестов.
+BOOTSTRAP_CHECK = Check("npm", "npm test",
+                        "тестов в проекте ещё нет: если есть или создаёшь package.json "
+                        "со скриптом test")
+
+
+EMPTY_REPO_FILES = {"readme.md", "readme", "license", "license.md", ".gitignore",
+                    ".gitattributes"}
+
+
+def is_empty_repo(path: Path) -> bool:
+    """В репозитории ещё нет кода: только README, лицензия и служебные файлы."""
+    try:
+        names = [p.name.lower() for p in Path(path).iterdir() if p.name != ".git"]
+    except OSError:
+        return False
+    return all(n in EMPTY_REPO_FILES for n in names)
+
+
 def agent_tools(check: "Check | None" = None) -> list[str]:
     return ALLOWED_TOOLS + (TEST_TOOLS.get(check.kind, []) if check else [])
 
@@ -90,8 +112,13 @@ def self_test_rule(check: "Check | None") -> str:
     """Прогон тестов агентом до сдачи. Решает всё равно проверка системы после него."""
     if not can_self_test(check):
         return ""
+    if check is BOOTSTRAP_CHECK:
+        lead = ("ТЕСТОВ В ПРОЕКТЕ ЕЩЁ НЕТ. Если ты создаёшь (или уже есть) package.json "
+                "со скриптом test, ПЕРЕД СДАЧЕЙ прогони `npm test`. ")
+    else:
+        lead = f"ПЕРЕД СДАЧЕЙ прогони тесты: `{check.cmd}`. "
     return (
-        f"ПЕРЕД СДАЧЕЙ прогони тесты: `{check.cmd}`. Запускай инструментом Bash ровно "
+        lead + "Запускай инструментом Bash ровно "
         "этой командой — без cd, &&, пайпов и перенаправлений: ты уже в корне проекта, "
         "а разрешение выдано только на голую команду. Не вышло через Bash — та же "
         "голая команда через PowerShell. Если красные — разберись и чини, "
@@ -396,7 +423,7 @@ def code_rules(check: "Check | None", run_check: "Check | None" = None) -> str:
         # было правило, а не агент. Независимая проверка тут даже лучше: тот,
         # кто писал код, не может сам объявить его рабочим.
         + ("4. Тесты прогоняешь сам, как сказано ниже, и чинишь до зелёных. Решает "
-           "всё равно проверка системы после тебя, а не твои слова.\n"
+           "всё равно отдельная проверка системы после тебя, а не твои слова.\n"
            if can_self_test(run_check) else
            "4. Запускать тесты тебе не нужно: их прогонит отдельная проверка после "
            "тебя, и решает именно её результат, а не твои слова. Пиши так, чтобы "
@@ -1398,6 +1425,27 @@ class Worker:
                         "commit", "-m", f"brief: {task.title} (#{task.issue_number})")
         return True
 
+    def _clean_new_package(self, violation: str, changes) -> bool:
+        """v52: новый package.json без пакетов и без скриптов установки — не зависимости.
+
+        Первый же каркас нового проекта создаёт package.json ради `npm test`, и гейт
+        видел в этом «зависимости»: Merge блокировался на каждом новом сайте. Новый
+        файл без единого пакета ничего не ставит. Изменение существующего, любой
+        пакет или preinstall/postinstall — по-прежнему блок.
+        """
+        if not violation.endswith("— зависимости"):
+            return False
+        path = violation.rsplit(" — ", 1)[0]
+        if path.rsplit("/", 1)[-1] != "package.json":
+            return False
+        if not any(st.startswith("A") and p.replace("\\", "/") == path for st, p in changes):
+            return False
+        try:
+            text = (self.repo_dir / path).read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return not _package_json_names(text)
+
     async def _dependency_notes(self, base_sha: str, changes) -> list[str]:
         """Имена новых пакетов: человек должен видеть, что именно просит поставить агент."""
         notes = []
@@ -1516,6 +1564,8 @@ class Worker:
             res.log.append("Агент работает")
             # Чем проверяет система — тем же агент может проверить себя до сдачи.
             run_check = self.check_for(repo)
+            if run_check is None and is_empty_repo(self.repo_dir):
+                run_check = BOOTSTRAP_CHECK  # v52: каркас нового проекта может проверить себя
             code, out = await self._run(*self.sandboxed(agent_args(self.cfg, run_check)),
                                         # Раскладку тестов берём из распознавания, а
                                         # не из check_for: команда, заданная через
@@ -1585,7 +1635,9 @@ class Worker:
                              + "\n".join(f"- {x}" for x in leaks[:10]))
                 return res
 
-            res.gate_touched = gate_violations(changes) + scale_violations(changes)
+            res.gate_touched = [v for v in gate_violations(changes)
+                                if not self._clean_new_package(v, changes)]
+            res.gate_touched += scale_violations(changes)
             res.gate_touched += await self._dependency_notes(base_sha, changes)
             # Дописываем, а не присваиваем: предупреждения о браузере и об
             # остановке процессов уже лежат здесь, и присваивание их стирало.
