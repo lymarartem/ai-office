@@ -21,7 +21,7 @@ from office import metrics, offthread, planner, testcount
 from office.secrets import redact
 from office.store import (BUSY_DETAIL, MERGED, PR_BLOCKED, PR_CLOSED, PR_OPEN,
                           QUEUED, RUNNING, Store)
-from office import journal, pages, reviewer, version
+from office import ci_gate, journal, pages, reviewer, version
 from office.verify import describe, detect
 from office.worker import CLEANUP_UNKNOWN_MESSAGE, Result, Task, Worker, repo_slug
 
@@ -1107,7 +1107,14 @@ class OfficeBot:
             if not res.mergeable:
                 self.note_outcome(repo, task.issue_number, PR_BLOCKED,
                                   block_reason(res))
-        if res.mergeable:
+        if res.mergeable and tg is not None and self._waits_for_checks(res, repo):
+            # v49: в репозитории может быть CI и независимое ревью. Ждём их в фоне,
+            # чтобы цикл задач не стоял, и мёржим только при зелёном итоге.
+            self.merge_after_checks(tg, task, res, repo, approval_id)
+            extra = ("\n\n⏳ Автомерж ждёт проверки GitHub (тесты и ревью). "
+                     "Итог пришлю отдельным сообщением.")
+            buttons = None
+        elif res.mergeable:
             merged = await self.try_auto_merge(task, res, repo)
             if merged is not None:
                 extra = "\n\n🤖 Автомерж: PR влит без твоего участия."
@@ -1158,6 +1165,80 @@ class OfficeBot:
         self._jobs.add(job)
         job.add_done_callback(self._jobs.discard)
 
+    # v49: сколько ждать проверок GitHub перед автомержем. Ревью Claude идёт
+    # несколько минут; 20 минут — его собственный предел в workflow.
+    CHECKS_TIMEOUT = 20 * 60
+    CHECKS_GRACE = 90
+    CHECKS_INTERVAL = 20
+
+    def _may_auto_merge(self, res: Result, repo: str) -> bool:
+        """Можно ли этот PR вливать без человека (без учёта проверок GitHub)."""
+        row = self.store.active_project()
+        autonomous = bool(row and row["repo"] == repo and row["autonomous"])
+        if not autonomous or self.self_repo(repo):
+            return False
+        # «Прошли, но сколько — неизвестно» это не подтверждение: сам не мёржим.
+        if res.tests_count_unknown:
+            logger.info("Автомерж #%s не сделан: число выполненных тестов неизвестно",
+                        res.pr_number)
+            return False
+        # Сайт публикуется сам только с подтверждённой проверкой в браузере:
+        # «не смогли проверить» — не повод выкладывать то, чего никто не видел.
+        if res.site_check and res.browser != "pass":
+            logger.info("Автомерж #%s не сделан: проверка в браузере — %s",
+                        res.pr_number, res.browser or "нет")
+            return False
+        return True
+
+    def _waits_for_checks(self, res: Result, repo: str) -> bool:
+        """Ждать ли проверок GitHub. Клиент без checks() (подделки в старых тестах)
+        ведёт себя как раньше: мёржит по своим тестам."""
+        return (callable(getattr(self.gh, "checks", None)) and bool(res.head_sha)
+                and self._may_auto_merge(res, repo))
+
+    def merge_after_checks(self, tg, task: Task, res: Result, repo: str,
+                           approval_id: int | None) -> None:
+        """Фоновое ожидание проверок и автомерж (v49). Красное — кнопки человеку."""
+        async def run():
+            try:
+                state, why = await ci_gate.wait(
+                    functools.partial(self.gh.checks, res.head_sha, repo),
+                    timeout=self.CHECKS_TIMEOUT, grace=self.CHECKS_GRACE,
+                    interval=self.CHECKS_INTERVAL)
+                merged = None
+                if state in (ci_gate.PASS, ci_gate.NONE):
+                    merged = await self.try_auto_merge(task, res, repo)
+                if merged is not None:
+                    await tg.send_message(
+                        self.cfg.owner_id,
+                        f"🤖 PR #{res.pr_number} влит автомержем. Проверки GitHub: {why}.")
+                    if res.site_check:
+                        self.announce_site(tg, repo, merged)
+                    return
+                await asyncio.to_thread(self.store.approve, repo, res.pr_number,
+                                        res.head_sha, task.issue_number, res.site_check)
+                await asyncio.to_thread(self.store.log, repo, task.issue_number,
+                                        "auto-merge-held", f"PR #{res.pr_number}: {why}")
+                await tg.send_message(
+                    self.cfg.owner_id,
+                    f"✋ PR #{res.pr_number} не влит сам. Проверки GitHub: {why}.\n"
+                    "Посмотри комментарий ревьюера в PR и реши сам.",
+                    reply_markup=pr_buttons(res, approval_id))
+            except Exception:  # noqa: BLE001 — сбой ожидания не должен ронять бота
+                logger.exception("Автомерж после проверок #%s не удался", res.pr_number)
+                try:
+                    await asyncio.to_thread(self.store.approve, repo, res.pr_number,
+                                            res.head_sha, task.issue_number, res.site_check)
+                    await tg.send_message(
+                        self.cfg.owner_id,
+                        f"⚠️ PR #{res.pr_number}: не смог дождаться проверок, решай сам.",
+                        reply_markup=pr_buttons(res, approval_id))
+                except Exception:  # noqa: BLE001
+                    logger.exception("Не смог сообщить про PR #%s", res.pr_number)
+        job = asyncio.create_task(run(), name=f"checks-{repo}-{res.pr_number}")
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+
     async def try_auto_merge(self, task: Task, res: Result, repo: str) -> str | None:
         """Мёржит сам, если проект помечен автономным. Для репозитория бота — никогда:
         сломанный PR в его собственном коде убьёт систему целиком.
@@ -1165,20 +1246,7 @@ class OfficeBot:
         None — не смёржено, решает человек. Строка — коммит в основной ветке
         (может быть пустой, если GitHub его не вернул).
         """
-        row = self.store.active_project()
-        autonomous = bool(row and row["repo"] == repo and row["autonomous"])
-        if not autonomous or self.self_repo(repo):
-            return None
-        # «Прошли, но сколько — неизвестно» это не подтверждение: сам не мёржим.
-        if res.tests_count_unknown:
-            logger.info("Автомерж #%s не сделан: число выполненных тестов неизвестно",
-                        res.pr_number)
-            return None
-        # Сайт публикуется сам только с подтверждённой проверкой в браузере:
-        # «не смогли проверить» — не повод выкладывать то, чего никто не видел.
-        if res.site_check and res.browser != "pass":
-            logger.info("Автомерж #%s не сделан: проверка в браузере — %s",
-                        res.pr_number, res.browser or "нет")
+        if not self._may_auto_merge(res, repo):
             return None
         try:
             merged = await asyncio.to_thread(self.gh.merge_pr, res.pr_number,

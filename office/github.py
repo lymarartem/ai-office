@@ -133,6 +133,13 @@ class GitHub:
                        json={"merge_method": "squash", "sha": sha})
         return d.get("sha", "")
 
+    def checks(self, sha: str, repo: str | None = None) -> list[dict]:
+        """Проверки GitHub (Actions и прочие check runs) на коммите: имя, статус, итог."""
+        d = self._call("GET", f"/commits/{sha}/check-runs", (200,), repo=repo,
+                       params={"per_page": 100})
+        return [{"name": r.get("name", ""), "status": r.get("status", ""),
+                 "conclusion": r.get("conclusion")} for r in d.get("check_runs", [])]
+
     def _maybe(self, path: str, repo: str | None) -> dict | None:
         """GET, где 404 значит «этого нет», а не ошибку."""
         try:

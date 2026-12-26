@@ -11,7 +11,7 @@ import hashlib
 from functools import lru_cache
 from pathlib import Path
 
-VERSION = "v48"
+VERSION = "v49"
 OFFICE_DIR = Path(__file__).resolve().parent
 
 
