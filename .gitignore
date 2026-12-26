@@ -22,3 +22,18 @@ workspace/
 .venv/
 .pytest_cache/
 *.bundle
+
+# backups and local references
+backup-*/
+elise-reference/
+
+# secrets
+.env.*
+!.env.example
+*.pem
+*.key
+
+# runtime files
+*.log
+*.db-wal
+*.db-shm
