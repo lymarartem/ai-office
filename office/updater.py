@@ -167,10 +167,16 @@ class Updater:
         if rc:
             return False, "не создал копию: " + out[-200:]
         try:
-            rc, out = self.run(self.python, "-m", "pytest", "-q", "-x", "tests",
+            rc, out = self.run(self.python, "-m", "pytest", "-q", "-x", "-rfE", "tests",
                                cwd=wt, timeout=TEST_TIMEOUT)
-            tail = out.strip().splitlines()[-1] if out.strip() else ""
-            return rc == 0, tail[-200:]
+            lines = out.strip().splitlines()
+            tail = lines[-1] if lines else ""
+            # v53: «1 failed» без имени теста ничего не говорит — владелец шёл
+            # запускать pytest руками. Называем первые упавшие.
+            failed = [ln.split(" - ")[0].replace("FAILED ", "")
+                      for ln in lines if ln.startswith(("FAILED ", "ERROR "))][:3]
+            why = tail[-200:] + ("; упали: " + ", ".join(failed) if failed else "")
+            return rc == 0, why
         finally:
             self.run("git", "worktree", "remove", "--force", str(wt))
             shutil.rmtree(wt, ignore_errors=True)

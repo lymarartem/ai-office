@@ -54,7 +54,7 @@ FILES = (
     "tests/test_agent_file_access.py", "tests/test_ci_gate_v49.py", "tests/test_env_isolation.py",
     "tests/test_eol.py", "tests/test_heartbeat_v44.py", "tests/test_journal.py",
     "tests/test_no_lost_tasks.py", "tests/test_selftest.py", "tests/test_token_storage.py",
-    "tests/test_updater_v50.py", "tests/test_updater_v51.py", "tests/test_new_projects_v52.py",
+    "tests/test_updater_v50.py", "tests/test_updater_v51.py", "tests/test_new_projects_v52.py", "tests/test_updater_v53.py",
 )
 
 # «должно быть 305 passed», «305 passed in 18s» — любое заявление о числе тестов.
