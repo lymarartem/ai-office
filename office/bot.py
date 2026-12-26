@@ -352,6 +352,7 @@ class OfficeBot:
                         for i in range(cfg.parallel)]
         self.running: dict[int, tuple[Task, Worker]] = {}
         self.exhausted: list[int] = []  # задачи, исчерпавшие лимит попыток
+        self._issues_polled = time.time()  # v54: при старте задачи и так берёт recover
         self._pr_wait: dict[str, tuple[float, int | None, int]] = {}  # v52
         self._pr_wait_told: set[tuple[str, int]] = set()
         self._update_announced = False  # v50: просьба выйти ради обновления замечена
@@ -448,6 +449,17 @@ class OfficeBot:
         # лежит ветка совсем другого проекта: задача падала на `git fetch origin
         # <чужая ветка>` ещё до агента. /task этим не страдал, потому что ветку
         # передаёт, и дефект дождался первой задачи, вошедшей через recover.
+        restored += await self.pull_new_issues()
+        return sorted(set(restored))
+
+    async def pull_new_issues(self) -> list[int]:
+        """Issue с меткой agent активного проекта, о которых база ещё не знает (v54).
+
+        Раньше это делалось только при старте: задачи, заведённые прямо в GitHub
+        (руками, самоулучшением, чужим скриптом), лежали до перезапуска бота —
+        на konsept-frisor шесть задач час ждали, пока кто-то перезапустит бота.
+        """
+        restored: list[int] = []
         repo, base, _ = self.current_project()
         issues = await offthread.run(self.gh.open_agent_issues, "agent", repo,
                                      what="чтение задач из GitHub",
@@ -468,6 +480,27 @@ class OfficeBot:
             if await self.enqueue(task):
                 restored.append(task.issue_number)
         return sorted(set(restored))
+
+    ISSUE_POLL_EVERY = 120.0
+
+    async def _poll_issues(self, app) -> None:
+        """Раз в ISSUE_POLL_EVERY — новые задачи из GitHub. Сбой не роняет цикл."""
+        now = time.time()
+        if now - self._issues_polled < self.ISSUE_POLL_EVERY:
+            return
+        self._issues_polled = now
+        try:
+            new = await self.pull_new_issues()
+        except Exception:  # noqa: BLE001 — GitHub недоступен: попробуем в следующий раз
+            logger.warning("Не прочитал новые задачи из GitHub", exc_info=True)
+            return
+        if new:
+            try:
+                await app.bot.send_message(
+                    self.cfg.owner_id,
+                    "📥 Новые задачи из GitHub в очереди: " + ", ".join(f"#{n}" for n in new))
+            except Exception:  # noqa: BLE001
+                logger.exception("Не сообщил о новых задачах")
 
     async def _start(self, app: Application) -> None:
         notes = []
@@ -1463,6 +1496,7 @@ class OfficeBot:
                 await asyncio.sleep(self.poll_interval)
                 return
         self._cleanup_warned = False
+        await self._poll_issues(app)
         # v52: задачи одного проекта — по очереди. Каждая ветвится от main, и если
         # PR предыдущей ещё не влит, следующая строится на пустом месте: на
         # konsept-frisor восемь задач плана ушли восемью PR от голого README,
