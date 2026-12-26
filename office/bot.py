@@ -429,7 +429,11 @@ class OfficeBot:
                 if self.store.exhausted(repo, task.issue_number):
                     self.exhausted.append(task.issue_number)
                 continue  # про эту задачу база знает, её судьбу решает она
-            if await asyncio.to_thread(self.gh.has_open_pr, task.branch):
+            # Номера issue у проектов совпадают: PR ищем в репозитории задачи,
+            # а не в том, что записан в .env.
+            branch = (task.branch if repo == self.cfg.github_repo
+                      else f"{repo}:{task.branch}")
+            if await asyncio.to_thread(self.gh.has_open_pr, branch):
                 continue
             if await self.enqueue(task):
                 restored.append(task.issue_number)

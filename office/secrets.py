@@ -11,13 +11,14 @@ import os
 import re
 from pathlib import Path
 
-MAX_SCAN_BYTES = 512 * 1024     # большие файлы не читаем целиком
 MAX_FILE_BYTES = 5 * 1024 * 1024  # в репозиторий сайта такому не место
 
 # Имена, которых в репозитории быть не должно
 SECRET_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
                 "credentials.json", "service-account.json", ".npmrc", ".pypirc",
                 ".git-credentials", "secrets.json"}
+# .env.staging, .env.backup и прочие — тоже секреты; образцы без значений можно
+ENV_SAMPLES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
 SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
 
 # Папки, которые агент мог нагенерировать и которые не должны попадать в историю
@@ -29,7 +30,10 @@ PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("токен GitHub", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
     ("токен GitHub", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{50,}\b")),
     ("ключ Anthropic", re.compile(r"\bsk-ant-[A-Za-z0-9\-_]{20,}\b")),
+    ("ключ OpenRouter", re.compile(r"\bsk-or-(?:v\d+-)?[A-Za-z0-9]{32,}\b")),
     ("ключ OpenAI", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{40,}\b")),
+    # Нынешние ключи OpenAI содержат дефисы и подчёркивания
+    ("ключ OpenAI", re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}")),
     # Без \b слева: в URL бота токен стоит сразу после "bot", а между "t" и
     # цифрой границы слова нет, и прежний шаблон этот — единственный реальный —
     # случай пропускал. Lookbehind не пускает совпадение внутрь длинного числа.
@@ -40,8 +44,17 @@ PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _is_text(blob: bytes) -> bool:
-    return b"\x00" not in blob[:8000]
+def _text(blob: bytes) -> str | None:
+    """Текст файла или None, если он двоичный.
+
+    UTF-16 узнаём по метке: так пишет `>` в Windows PowerShell 5.1. Нулевые байты
+    делали такой файл «двоичным», и ключ в нём проходил досмотр.
+    """
+    if blob.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return blob.decode("utf-16", errors="replace")
+    if b"\x00" in blob[:8000]:
+        return None
+    return blob.decode("utf-8", errors="replace")
 
 
 def scan_path(path: Path, rel: str) -> list[str]:
@@ -51,7 +64,9 @@ def scan_path(path: Path, rel: str) -> list[str]:
 
     if parts & JUNK_DIRS:
         return [f"{rel}: это сгенерированная папка, в репозитории ей не место"]
-    if name in SECRET_NAMES or name.endswith(SECRET_SUFFIXES):
+    low = name.lower()
+    if (low in SECRET_NAMES or low.endswith(SECRET_SUFFIXES)
+            or (low.startswith(".env.") and low not in ENV_SAMPLES)):
         return [f"{rel}: файл с секретами не должен попадать в репозиторий"]
 
     try:
@@ -62,12 +77,12 @@ def scan_path(path: Path, rel: str) -> list[str]:
         return [f"{rel}: {size // 1024 // 1024} МБ — слишком большой файл для репозитория"]
 
     try:
-        blob = path.read_bytes()[:MAX_SCAN_BYTES]
+        blob = path.read_bytes()  # целиком: размер уже ограничен MAX_FILE_BYTES
     except OSError:
         return []
-    if not _is_text(blob):
+    text = _text(blob)
+    if text is None:
         return []
-    text = blob.decode("utf-8", errors="replace")
     found = []
     for label, pattern in PATTERNS:
         if pattern.search(text):
