@@ -19,7 +19,7 @@ from pathlib import Path
 
 import requests
 
-from office import heartbeat
+from office import heartbeat, updater as upd
 from office.config import Settings, load
 from office.lock import SingleInstance
 
@@ -37,8 +37,11 @@ COLD_START_AFTER = 600.0
 
 
 class Watchdog:
-    def __init__(self, cfg: Settings, *, check_every: float = CHECK_EVERY):
+    def __init__(self, cfg: Settings, *, check_every: float = CHECK_EVERY,
+                 updater: "upd.Updater | None" = None):
         self.cfg = cfg
+        self._checks_warned = False
+        self.updater = updater  # v50: самообновление; None — выключено (и в тестах)
         self.check_every = check_every
         self.restarts = 0
         # None, а не 0.0: «ни разу не перезапускал» — это отдельное состояние, а не
@@ -103,7 +106,51 @@ class Watchdog:
 
     # --- один шаг наблюдения ---
 
+    def spawn_bot(self) -> None:
+        """Запуск бота без счётчиков перезапусков: для самообновления это не сбой."""
+        kwargs = {"creationflags": 0x00000008} if sys.platform == "win32" else {
+            "start_new_session": True}
+        subprocess.Popen([sys.executable, "-m", "office"],
+                         cwd=str(Path(__file__).resolve().parent.parent), **kwargs)
+
+    def ci_green(self, sha: str) -> bool:
+        """Все проверки GitHub по коммиту закончились успешно (и они вообще есть)."""
+        try:
+            r = requests.get(
+                f"https://api.github.com/repos/{self.cfg.github_repo}/commits/{sha}/check-runs",
+                headers={"Authorization": f"Bearer {self.cfg.github_token}",
+                         "Accept": "application/vnd.github+json"},
+                params={"per_page": 100}, timeout=30)
+            if r.status_code in (401, 403, 404) and not self._checks_warned:
+                # Тихо ждать вечно хуже всего: скажем один раз, чего не хватает.
+                self._checks_warned = True
+                self.tell("⚠️ Самообновление: GitHub не даёт прочитать проверки CI "
+                          f"(HTTP {r.status_code}). Токену бота нужен доступ "
+                          "Checks: Read-only к репозиторию бота.")
+            if r.status_code != 200:
+                return False
+            runs = r.json().get("check_runs", [])
+        except (requests.RequestException, ValueError):
+            return False
+        return bool(runs) and all(
+            x.get("status") == "completed" and x.get("conclusion") in ("success", "skipped",
+                                                                       "neutral")
+            for x in runs)
+
+    def fresh_since(self, since: float) -> bool:
+        data = heartbeat.read(self.cfg.workspace) or {}
+        try:
+            return float(data.get("at", 0)) >= since
+        except (TypeError, ValueError):
+            return False
+
     def step(self, now: float | None = None) -> str:
+        if self.updater is not None:
+            self.updater.step()
+            if self.updater.busy:
+                # Бота мы сами попросили выйти или только что подняли новую версию:
+                # обычная логика «нет бота — поднять» здесь помешала бы.
+                return "updating"
         state = self.verdict(now)
         if state == "ok":
             self.reported_stuck = False
@@ -172,7 +219,15 @@ def main() -> int:
     if missing := cfg.missing():
         print("❌ В .env не заданы: " + ", ".join(missing), file=sys.stderr)
         return 1
-    Watchdog(cfg).run()
+    dog = Watchdog(cfg)
+    if upd.enabled():
+        repo = Path(__file__).resolve().parent.parent
+        dog.updater = upd.Updater(
+            repo=repo, workspace=cfg.workspace, run=upd.git_runner(repo),
+            ci_green=dog.ci_green, bot_running=dog.bot_is_running,
+            start_bot=dog.spawn_bot, tell=dog.tell, fresh_since=dog.fresh_since)
+        logger.info("Самообновление включено (выключить: AUTO_UPDATE=0)")
+    dog.run()
     return 0
 
 

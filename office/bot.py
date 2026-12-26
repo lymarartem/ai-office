@@ -21,7 +21,7 @@ from office import metrics, offthread, planner, testcount
 from office.secrets import redact
 from office.store import (BUSY_DETAIL, MERGED, PR_BLOCKED, PR_CLOSED, PR_OPEN,
                           QUEUED, RUNNING, Store)
-from office import ci_gate, journal, pages, reviewer, version
+from office import ci_gate, journal, pages, reviewer, updater, version
 from office.verify import describe, detect
 from office.worker import CLEANUP_UNKNOWN_MESSAGE, Result, Task, Worker, repo_slug
 
@@ -352,6 +352,7 @@ class OfficeBot:
                         for i in range(cfg.parallel)]
         self.running: dict[int, tuple[Task, Worker]] = {}
         self.exhausted: list[int] = []  # задачи, исчерпавшие лимит попыток
+        self._update_announced = False  # v50: просьба выйти ради обновления замечена
         self._jobs: set[asyncio.Task] = set()  # идущие задачи, чтобы дождаться их при остановке
         self.poll_interval = 1.0
         self._lost_claim = False    # claim мог записаться, а ответ не дойти
@@ -1364,6 +1365,18 @@ class OfficeBot:
             if back:
                 logger.warning("Вернул в очередь после обрыва: %s",
                                ", ".join(str(i) for _r, i in back))
+        # v50: сторож ставит новую версию. Новых задач не берём; когда текущие
+        # и фоновые (ожидание проверок, ссылка на сайт) закончились — выходим сами,
+        # сторож переключит код и поднимет бота. Убивать нас ему не нужно.
+        if updater.update_requested(self.cfg.workspace):
+            if not self._update_announced:
+                self._update_announced = True
+                logger.info("Просят выйти ради обновления: доделываю и выхожу")
+            if not self.running and not self._jobs:
+                logger.info("Свободен — выхожу ради обновления")
+                app.stop_running()
+            await asyncio.sleep(self.poll_interval)
+            return
         if self.free_worker() is None:
             await asyncio.sleep(self.poll_interval)
             return
