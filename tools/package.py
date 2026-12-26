@@ -44,11 +44,17 @@ FILES = (
     "office/offthread.py", "office/planner.py", "office/secrets.py", "office/store.py",
     "office/browsercheck.py", "office/design.py", "office/metrics.py", "office/pages.py", "office/ram.py", "office/reviewer.py", "office/testcount.py", "office/verify.py",
     "office/watchdog.py", "office/webcheck.py", "office/worker.py",
+    "office/ci_gate.py", "office/eol.py", "office/journal.py", "office/updater.py",
+    "office/version.py",
     "tests/conftest.py", "tests/test_offthread.py", "tests/test_office.py",
     "tests/test_planner.py",
     "tests/test_ping.py", "tests/test_secrets.py",
     "tests/test_browsercheck.py", "tests/test_design.py", "tests/test_metrics.py", "tests/test_hardening.py", "tests/test_designlock.py", "tests/test_reviewer.py", "tests/test_testcount.py",
     "tests/test_webcheck.py",
+    "tests/test_agent_file_access.py", "tests/test_ci_gate_v49.py", "tests/test_env_isolation.py",
+    "tests/test_eol.py", "tests/test_heartbeat_v44.py", "tests/test_journal.py",
+    "tests/test_no_lost_tasks.py", "tests/test_selftest.py", "tests/test_token_storage.py",
+    "tests/test_updater_v50.py", "tests/test_updater_v51.py", "tests/test_new_projects_v52.py",
 )
 
 # «должно быть 305 passed», «305 passed in 18s» — любое заявление о числе тестов.

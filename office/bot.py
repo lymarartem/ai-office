@@ -352,6 +352,8 @@ class OfficeBot:
                         for i in range(cfg.parallel)]
         self.running: dict[int, tuple[Task, Worker]] = {}
         self.exhausted: list[int] = []  # задачи, исчерпавшие лимит попыток
+        self._pr_wait: dict[str, tuple[float, int | None, int]] = {}  # v52
+        self._pr_wait_told: set[tuple[str, int]] = set()
         self._update_announced = False  # v50: просьба выйти ради обновления замечена
         self._jobs: set[asyncio.Task] = set()  # идущие задачи, чтобы дождаться их при остановке
         self.poll_interval = 1.0
@@ -1166,6 +1168,46 @@ class OfficeBot:
         self._jobs.add(job)
         job.add_done_callback(self._jobs.discard)
 
+    PR_WAIT_RECHECK = 60.0  # как часто спрашивать GitHub, влит ли PR, пока ждём
+
+    async def _waits_for_previous_pr(self, app) -> bool:
+        """Есть ли у проекта следующей задачи открытый PR агента по другой задаче."""
+        nxt = await offthread.run(self.store.peek, what="следующая задача")
+        if nxt is None:
+            return False
+        repo, issue = nxt
+        repo = repo or self.cfg.github_repo
+        # Только автономный проект: там PR вливается сам, и очередь разойдётся без
+        # человека. В ручном режиме владелец сам решает, когда мёржить, и держать
+        # ради этого все задачи бот не должен.
+        row = await offthread.run(self.store.active_project, what="активный проект")
+        if not (row and row["repo"] == repo and row["autonomous"]):
+            return False
+        now = time.time()
+        cached = self._pr_wait.get(repo)
+        if cached and now < cached[0] and cached[2] == issue:
+            return cached[1] is not None
+        try:
+            prs = await asyncio.to_thread(self.gh.open_agent_prs, repo)
+        except Exception:  # noqa: BLE001 — не знаем, значит не держим очередь
+            logger.warning("Не узнал открытые PR %s, беру задачу как раньше", repo)
+            prs = []
+        others = [(pr, i) for pr, i in prs if i != issue]
+        blocker = others[0][0] if others else None
+        self._pr_wait[repo] = (now + self.PR_WAIT_RECHECK, blocker, issue)
+        if blocker is None:
+            self._pr_wait_told.discard((repo, issue))
+            return False
+        if (repo, issue) not in self._pr_wait_told:
+            self._pr_wait_told.add((repo, issue))
+            try:
+                await app.bot.send_message(self.cfg.owner_id,
+                    f"⏸ #{issue} жду: сначала должен влиться PR #{blocker} в {repo}. "
+                    "Задачи проекта идут по очереди — каждая строится на предыдущей.")
+            except Exception:  # noqa: BLE001 — сообщение не повод ронять цикл
+                logger.exception("Не сообщил про ожидание PR")
+        return True
+
     # v49: сколько ждать проверок GitHub перед автомержем. Ревью Claude идёт
     # несколько минут; 20 минут — его собственный предел в workflow.
     CHECKS_TIMEOUT = 20 * 60
@@ -1421,6 +1463,13 @@ class OfficeBot:
                 await asyncio.sleep(self.poll_interval)
                 return
         self._cleanup_warned = False
+        # v52: задачи одного проекта — по очереди. Каждая ветвится от main, и если
+        # PR предыдущей ещё не влит, следующая строится на пустом месте: на
+        # konsept-frisor восемь задач плана ушли восемью PR от голого README,
+        # каждая заново собирала каркас, а «финальная проверка» проверяла пустоту.
+        if await self._waits_for_previous_pr(app):
+            await asyncio.sleep(self.poll_interval)
+            return
         try:
             stored = await offthread.run(self.store.claim, what="взятие задачи из базы")
         except offthread.StepStalled:
