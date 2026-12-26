@@ -881,7 +881,8 @@ def git_auth_env(token: str, no_hooks: Path) -> dict[str, str]:
 class Worker:
     def __init__(self, cfg: Settings, gh: GitHub, chosen_check=None, slot: int = 0,
                  lock: asyncio.Lock | None = None, form_action=None,
-                 project_mode=None, approved_images=None):
+                 project_mode=None, approved_images=None, project_base=None,
+                 add_spend=None):
         self.cfg = cfg
         self.gh = gh
         # Куда сайт проекта шлёт заявки (/form). Как и проверку, берём извне.
@@ -890,6 +891,11 @@ class Worker:
         # берутся извне: лежали бы в репозитории, агент правил бы их сам.
         self.project_mode = project_mode or (lambda repo: "DEMO")
         self.approved_images = approved_images or (lambda repo: set())
+        # Ветка проекта — для плана: у задачи она записана в самой задаче. Пусто —
+        # исполнитель работает сам по себе, без бота, и обновлять копию неоткуда.
+        self.project_base = project_base or (lambda repo: "")
+        # Счёт за сутки: план и ревью тоже стоят денег, а задача считает только себя.
+        self.add_spend = add_spend or (lambda usd: None)
         self.shots_dir: Path | None = None  # куда класть снимки сайта текущей задачи
         self.kill_unconfirmed = False  # снимали дерево, но не подтвердили, что пусто
         # Деревья, чью остановку подтвердить не вышло. Держим их открытыми: по ним
@@ -1053,7 +1059,11 @@ class Worker:
         return (task.repo or self.cfg.github_repo, task.base_branch or self.cfg.base_branch)
 
     async def prepare_repo(self, task: Task) -> None:
-        repo, base = self.target(task)
+        await self.sync_repo(*self.target(task))
+        await self._run("git", "checkout", "--force", "-B", task.branch)
+
+    async def sync_repo(self, repo: str, base: str) -> None:
+        """Рабочая копия — ровно то, что лежит в ветке base на GitHub."""
         if not (self.repo_dir / ".git").exists():
             self.cfg.workspace.mkdir(parents=True, exist_ok=True)
             await self._run("git", "clone",
@@ -1080,7 +1090,6 @@ class Worker:
                                     check=False)
         if code != 0:
             logger.warning("Уборка рабочей копии прошла не полностью:\n%s", out[-500:])
-        await self._run("git", "checkout", "--force", "-B", task.branch)
 
     def sandboxed(self, args: list[str]) -> list[str]:
         return docker_wrap(self.cfg, self.repo_dir, args) if self.cfg.sandbox == "docker" else args
@@ -1110,14 +1119,32 @@ class Worker:
                 self.refuse_if_cleanup_unknown()
             except CleanupUnknown as e:
                 return [], str(e)
+            # Отмена относилась к прошлой задаче. С неснятым флагом план доходил
+            # до конца, стоил денег и объявлялся отменённым.
+            self._cancelled = False
+            # Папка могла остаться от другого проекта: план читал чужой код.
+            self.repo_dir = self.dir_for(repo)
+            self.repo_dir.parent.mkdir(parents=True, exist_ok=True)
+            if base := self.project_base(repo):
+                await self.sync_repo(repo, base)
             code, out = await self._run(
                 *self.sandboxed(plan_args(self.cfg)),
                 stdin=planner.prompt(request, repo),
                 timeout=self.cfg.agent_timeout, check=False)
+        await self._count_cost(out)
         ok, text = parse_agent_output(out)
         if not ok:
             return [], text or f"Агент вышел с кодом {code}."
         return planner.parse(text)
+
+    async def _count_cost(self, out: str) -> None:
+        """Цена плана или ревью — в суточный счёт. Сбой учёта их не отменяет."""
+        usd, _ = parse_agent_cost(out)
+        if usd:
+            try:
+                await asyncio.to_thread(self.add_spend, usd)
+            except Exception:  # noqa: BLE001
+                logger.exception("Не записалась цена плана или ревью: $%.2f", usd)
 
     async def review(self, task: Task) -> reviewer.Review | None:
         """Второй взгляд на то, что получилось. None — если посмотреть не вышло.
@@ -1144,6 +1171,7 @@ class Worker:
                 stdin=reviewer.prompt(task.title, task.body or "", changed,
                                       diff[:DIFF_LIMIT]),
                 timeout=self.cfg.agent_timeout, check=False)
+        await self._count_cost(out)
         ok, text = parse_agent_output(out)
         if not ok:
             logger.warning("Ревью не состоялось: агент вышел с кодом %s", code)
