@@ -56,12 +56,15 @@ def update_requested(workspace: Path) -> bool:
 
 
 def git_runner(repo: Path) -> Callable[..., tuple[int, str]]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    # Git ничего не должен спрашивать: отвечать сторожу некому. GIT_ASK_YESNO=false —
+    # Git для Windows сам отвечает «нет» на «Deletion of directory … failed. Should I
+    # try again? (y/n)» (папку держит OneDrive), а stdin=DEVNULL закрывает остальное.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASK_YESNO": "false"}
 
     def run(*args: str, cwd: Path | None = None, timeout: float = 120.0) -> tuple[int, str]:
         try:
             p = subprocess.run(list(args), cwd=str(cwd or repo), env=env, timeout=timeout,
-                               capture_output=True, text=True, encoding="utf-8",
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                                errors="replace")
             return p.returncode, (p.stdout + p.stderr).strip()
         except (OSError, subprocess.TimeoutExpired) as e:
