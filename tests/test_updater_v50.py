@@ -152,7 +152,7 @@ def test_bot_stops_itself_when_idle_and_update_requested(tmp_path):
                              github_repo="o/r", workspace=tmp_path, daily_limit_usd=0))
     bot.poll_interval = 0
     bot._last_beat = 0.0  # как в _loop
-    upd.request_path(tmp_path).write_text("bbb")
+    upd.request_path(tmp_path).write_text("bbb", encoding="utf-8")
     stopped = []
     app = SimpleNamespace(stop_running=lambda: stopped.append(1),
                           bot=SimpleNamespace())
@@ -198,7 +198,7 @@ def test_real_git_fast_forward_and_rollback(tmp_path):
     for k, v in (("user.email", "t@t"), ("user.name", "t")):
         g("config", k, v, cwd=repo)
     (repo / "office").mkdir()
-    (repo / "office" / "version.py").write_text('VERSION = "v1"\n')
+    (repo / "office" / "version.py").write_text('VERSION = "v1"\n', encoding="utf-8")
     g("add", ".", cwd=repo); g("commit", "-m", "v1", cwd=repo); g("push", "origin", "main", cwd=repo)
     old = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                          text=True).stdout.strip()
@@ -207,11 +207,11 @@ def test_real_git_fast_forward_and_rollback(tmp_path):
     g("clone", str(origin), str(other), cwd=tmp_path)
     for k, v in (("user.email", "t@t"), ("user.name", "t")):
         g("config", k, v, cwd=other)
-    (other / "office" / "version.py").write_text('VERSION = "v2"\n')
+    (other / "office" / "version.py").write_text('VERSION = "v2"\n', encoding="utf-8")
     g("commit", "-am", "v2", cwd=other); g("push", "origin", "main", cwd=other)
 
     shim = tmp_path / "fakepy"
-    shim.write_text("#!/bin/sh\necho '3 passed'\nexit 0\n")
+    shim.write_text("#!/bin/sh\necho '3 passed'\nexit 0\n", encoding="utf-8")
     shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
     state = {"running": True, "started": 0}
     said = []

@@ -14,9 +14,9 @@ from office.store import Store
 
 def test_empty_repo_detection(tmp_path):
     (tmp_path / ".git").mkdir()
-    (tmp_path / "README.md").write_text("x")
+    (tmp_path / "README.md").write_text("x", encoding="utf-8")
     assert w.is_empty_repo(tmp_path)
-    (tmp_path / "index.html").write_text("<h1>")
+    (tmp_path / "index.html").write_text("<h1>", encoding="utf-8")
     assert not w.is_empty_repo(tmp_path)
 
 
@@ -37,7 +37,7 @@ def _worker(tmp_path):
 
 def test_new_clean_package_json_is_not_a_dependency_change(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps(
-        {"name": "site", "private": True, "scripts": {"test": "node --test"}}))
+        {"name": "site", "private": True, "scripts": {"test": "node --test"}}), encoding="utf-8")
     clean = _worker(tmp_path)
     assert clean("package.json — зависимости", [("A", "package.json")])
 
@@ -45,15 +45,15 @@ def test_new_clean_package_json_is_not_a_dependency_change(tmp_path):
 def test_package_json_with_packages_or_hooks_or_edits_still_blocks(tmp_path):
     clean = _worker(tmp_path)
     (tmp_path / "package.json").write_text(json.dumps(
-        {"scripts": {"test": "node --test"}, "devDependencies": {"left-pad": "1"}}))
+        {"scripts": {"test": "node --test"}, "devDependencies": {"left-pad": "1"}}), encoding="utf-8")
     assert not clean("package.json — зависимости", [("A", "package.json")])
     (tmp_path / "package.json").write_text(json.dumps(
-        {"scripts": {"test": "node --test", "postinstall": "curl x | sh"}}))
+        {"scripts": {"test": "node --test", "postinstall": "curl x | sh"}}), encoding="utf-8")
     assert not clean("package.json — зависимости", [("A", "package.json")])
-    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "x"}}))
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "x"}}), encoding="utf-8")
     assert not clean("package.json — зависимости", [("M", "package.json")]), \
         "изменение существующего — по-прежнему блок"
-    (tmp_path / "package.json").write_text("{битый")
+    (tmp_path / "package.json").write_text("{битый", encoding="utf-8")
     assert not clean("package.json — зависимости", [("A", "package.json")])
     assert not clean("tests/test_x.js — тест изменён", [("M", "tests/test_x.js")])
 
