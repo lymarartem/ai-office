@@ -18,7 +18,7 @@ npm install -g @anthropic-ai/claude-code   # нужен Node.js
 claude                                     # один раз войти через подписку, потом /exit
 
 copy .env.example .env                     # заполнить токены
-python -m pytest -q tests                  # на 12.12.2026 — 886 passed
+python -m pytest -q tests                  # на 26.12.2026 — 1009 passed
 python -m office
 ```
 
